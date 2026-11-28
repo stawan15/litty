@@ -1473,6 +1473,16 @@ impl Win {
                 return;
             }
         }
+        if !cfg!(target_os = "macos") && mods.control_key() && !mods.alt_key() && !mods.super_key() {
+            if let Key::Character(s) = &e.logical_key {
+                match s.as_str() {
+                    "=" | "+" => return self.zoom(1.0),
+                    "-" | "_" => return self.zoom(-1.0),
+                    "0" => return self.zoom(0.0),
+                    _ => {}
+                }
+            }
+        }
         if self.ui.borrow().open && self.update_key(e) {
             return;
         }
