@@ -65,7 +65,11 @@ pub fn is_thai(c: char) -> bool {
 /// its stacked marks); words only break between cells. Returns word ranges as cell indices.
 pub fn words(cells: &[Vec<char>]) -> Vec<(usize, usize)> {
     let n = cells.len();
-    let text: Vec<u8> = cells.iter().flatten().map(|&c| (c as u32).wrapping_sub(0x0E00) as u8).collect();
+    let text: Vec<u8> = cells
+        .iter()
+        .flatten()
+        .map(|&c| if is_thai(c) { (c as u32 - 0x0E00) as u8 } else { 0xFF })
+        .collect();
     // Byte offset of each cell boundary.
     let mut at = Vec::with_capacity(n + 1);
     at.push(0);
@@ -138,5 +142,8 @@ mod tests {
         // Unknown letters stay together instead of splitting into single characters.
         assert_eq!(split("กินขฃฅ").concat(), "กินขฃฅ");
         assert_eq!(split(""), Vec::<String>::new());
+        // Non-Thai codepoints whose low byte would collide with Thai (e.g. U+10E01 - 0x0E00 = 0x01)
+        // must not match dictionary words ("กิน" vs "นา").
+        assert_eq!(words(&[vec!['\u{10E01}', 'ิ'], vec!['น'], vec!['า']]), [(0, 1), (1, 3)]);
     }
 }
