@@ -1,14 +1,17 @@
 mod boxdraw;
+mod clipboard;
 mod config;
 mod emoji;
 mod font;
 mod graphics;
 mod grid;
 mod img;
+mod input;
 mod kitty;
 #[cfg(target_os = "macos")]
 mod macos;
 mod present;
+mod pty;
 mod record;
 mod render;
 mod session;
@@ -16,17 +19,19 @@ mod thai;
 mod theme;
 mod update;
 
+use clipboard::{get as clipboard, set as clipboard_set};
 use grid::Grid;
+use input::{key_bytes, kitty_bytes, kitty_mods, mouse_report};
 use nix::libc;
-use nix::pty::{ForkptyResult, Winsize, forkpty};
+use nix::pty::Winsize;
 use present::Presenter;
+use pty::{Term, spawn_reader, spawn_shell};
 use render::{PaneView, Rect, Renderer, TabHit};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -38,7 +43,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "macos")]
 use winit::platform::macos::{ActiveEventLoopExtMacOS, WindowAttributesExtMacOS, WindowExtMacOS};
@@ -48,27 +53,20 @@ nix::ioctl_write_ptr_bad!(tiocswinsz, libc::TIOCSWINSZ, Winsize);
 
 /// Debug aid: with `LITTY_LOG=file`, every PTY read, key/paste sent and resize is appended
 /// with a timestamp, so display bugs can be replayed exactly.
-fn debug_log(tag: &str, bytes: &[u8]) {
+pub(crate) fn debug_log(tag: &str, bytes: &[u8]) {
     static LOG: OnceLock<Option<(Mutex<File>, Instant)>> = OnceLock::new();
     let log = LOG.get_or_init(|| {
         let path = std::env::var_os("LITTY_LOG")?;
         Some((Mutex::new(File::create(path).ok()?), Instant::now()))
     });
     if let Some((file, t0)) = log {
-        let _ = writeln!(file.lock().unwrap(), "{:>9.3} {tag} {:?}", t0.elapsed().as_secs_f32(), String::from_utf8_lossy(bytes));
+        if let Ok(mut f) = file.lock() {
+            let _ = writeln!(f, "{:>9.3} {tag} {:?}", t0.elapsed().as_secs_f32(), String::from_utf8_lossy(bytes));
+        }
     }
 }
 
-struct Term {
-    grid: Grid,
-    parser: Parser,
-    /// Cmd+Shift+R: this pane's output is being saved as an asciinema cast.
-    recorder: Option<record::Recorder>,
-    /// Takes image commands (APC) out of the output before the VT parser, which drops them.
-    apc: graphics::ApcSplit,
-}
-
-enum Ev {
+pub enum Ev {
     /// New output arrived in the pane with this id.
     Wake(usize),
     /// The shell of the pane with this id exited.
@@ -401,463 +399,6 @@ const AUTOSCROLL: Duration = Duration::from_millis(40);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Longest a synchronized update (mode 2026) may hold the screen back if the program never ends it.
 const SYNC_MAX: Duration = Duration::from_millis(150);
-
-/// Makes zsh report prompt and command boundaries (OSC 133) so the terminal can draw command
-/// blocks. The temporary ZDOTDIR only holds a .zshenv that restores the user's own ZDOTDIR and
-/// sources their .zshenv before adding the hooks.
-const ZSH_INTEGRATION: &str = r#"# litty shell integration (OSC 133 prompt marks).
-if [[ -n "$LT_ORIG_ZDOTDIR" ]]; then ZDOTDIR="$LT_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
-unset LT_ORIG_ZDOTDIR
-[[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
-if [[ -o interactive ]]; then
-  __lt_precmd() { printf '\e]133;D;%s\a\e]133;A\a\e]7;file://%s%s\a' "$?" "$HOST" "${PWD// /%20}"; }
-  __lt_preexec() {
-    # The command line, URL-encoded, so the terminal can name it when it finishes.
-    local LC_ALL=C s=${1[1,200]} o= c i
-    for (( i = 1; i <= $#s; i++ )); do
-      c=$s[i]
-      if [[ $c == [A-Za-z0-9._~/-] ]]; then o+=$c; else printf -v c '%%%02X' "'$c"; o+=$c; fi
-    done
-    printf '\e]133;C;cmdline_url=%s\a' "$o"
-  }
-  autoload -Uz add-zsh-hook
-  add-zsh-hook precmd __lt_precmd
-  add-zsh-hook preexec __lt_preexec
-fi
-"#;
-
-/// The same for bash. litty starts it as `-bash --posix` with ENV pointing here: a POSIX-mode shell
-/// reads only $ENV, so this script leaves POSIX mode and reads the usual login files itself before
-/// adding the hooks. The command line comes from history in PS0 (bash 4.4+), and only when this
-/// line was saved (so HISTCONTROL=ignorespace never names the wrong command).
-const BASH_INTEGRATION: &str = r#"# litty shell integration (OSC 133 prompt marks).
-builtin set +o posix
-if [ -n "${LT_ORIG_ENV+x}" ]; then export ENV="$LT_ORIG_ENV"; else builtin unset ENV; fi
-builtin unset LT_ORIG_ENV
-[ -r /etc/profile ] && builtin source /etc/profile
-for __lt_f in ~/.bash_profile ~/.bash_login ~/.profile; do
-  [ -r "$__lt_f" ] && { builtin source "$__lt_f"; break; }
-done
-builtin unset __lt_f
-__lt_precmd() {
-  local s=$?
-  __lt_next=$HISTCMD
-  builtin printf '\e]133;D;%s\a\e]133;A\a\e]7;file://%s%s\a' "$s" "$HOSTNAME" "${PWD// /%20}"
-  return $s
-}
-__lt_preexec() {
-  local LC_ALL=C h s o= c i
-  h=$(HISTTIMEFORMAT= builtin history 1)
-  h=${h#"${h%%[![:space:]]*}"}
-  if [ "${h%%[![:digit:]]*}" = "$__lt_next" ]; then
-    s=${h#*[[:digit:]]  }
-    s=${s:0:200}
-    for (( i = 0; i < ${#s}; i++ )); do
-      c=${s:i:1}
-      case $c in [A-Za-z0-9._~/-]) o+=$c ;; *) builtin printf -v c '%%%02X' "'$c"; o+=$c ;; esac
-    done
-  fi
-  builtin printf '\e]133;C;cmdline_url=%s\a' "$o"
-}
-PROMPT_COMMAND="__lt_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
-PS0='$(__lt_preexec)'"${PS0:-}"
-"#;
-
-/// The same for fish, found through XDG_DATA_DIRS as a vendor configuration snippet.
-const FISH_INTEGRATION: &str = r#"# litty shell integration (OSC 133 prompt marks).
-if set -q LT_ORIG_XDG_DATA_DIRS
-    if test -n "$LT_ORIG_XDG_DATA_DIRS"
-        set -gx XDG_DATA_DIRS $LT_ORIG_XDG_DATA_DIRS
-    else
-        set -e XDG_DATA_DIRS
-    end
-    set -e LT_ORIG_XDG_DATA_DIRS
-end
-if status is-interactive
-    function __lt_prompt --on-event fish_prompt
-        printf '\e]133;D;%s\a\e]133;A\a\e]7;file://%s%s\a' "$__lt_status" $hostname (string replace -a ' ' '%20' -- $PWD)
-    end
-    function __lt_preexec --on-event fish_preexec
-        printf '\e]133;C;cmdline_url=%s\a' (string escape --style=url -- (string sub -l 200 -- $argv[1]))
-    end
-    function __lt_postexec --on-event fish_postexec
-        set -g __lt_status $status
-    end
-end
-"#;
-
-/// Write a shell integration script to `<cache>/litty/<dir>/<file>`; returns that directory.
-fn install_integration(dir: &str, file: &str, script: &str) -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    let dir = cache.join("litty").join(dir);
-    let path = dir.join(file);
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    std::fs::write(path, script).ok()?;
-    Some(dir)
-}
-
-/// Look `name` up in PATH (the child is started with execve, which does no lookup itself).
-fn resolve_program(name: &str) -> Option<CString> {
-    let path = if name.contains('/') {
-        PathBuf::from(name)
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())?
-    };
-    CString::new(path.to_str()?).ok()
-}
-
-/// Start `command` (`litty -e cmd args...`), or a login shell if empty, on a new PTY, in
-/// `cwd` if given. Returns the PTY master and the child's pid.
-///
-/// Everything the child needs is built before forking: other threads exist by now, so the child
-/// may only call async-signal-safe functions (chdir, execve, _exit) and the environment is
-/// passed explicitly instead of mutating our own.
-fn spawn_shell(size: &Winsize, command: &[String], cwd: Option<&str>) -> Option<(File, i32)> {
-    let login = command.is_empty();
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let name = shell.rsplit('/').next().unwrap_or("sh");
-    let (path, mut argv): (CString, Vec<CString>) = if login {
-        // Login shell, like other terminals: argv[0] is "-name".
-        (CString::new(shell.clone()).ok()?, vec![CString::new(format!("-{name}")).ok()?])
-    } else {
-        (resolve_program(&command[0])?, command.iter().map(|a| CString::new(a.as_str()).ok()).collect::<Option<_>>()?)
-    };
-
-    let mut env: Vec<(String, String)> =
-        std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
-    let mut set = |k: &str, v: String| {
-        env.retain(|(ek, _)| ek != k);
-        env.push((k.to_string(), v));
-    };
-    set("TERM", config::get().term.clone().unwrap_or_else(|| "xterm-256color".into()));
-    set("COLORTERM", "truecolor".into());
-    set("TERM_PROGRAM", "litty".into());
-    set("TERM_PROGRAM_VERSION", update::VERSION.into());
-    // The app bundle carries litty's terminfo (xterm-litty); the trailing ':' keeps the system's.
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.parent()?.join("Resources/terminfo"))).filter(|d| d.is_dir()) {
-        let rest = std::env::var("TERMINFO_DIRS").unwrap_or_default();
-        set("TERMINFO_DIRS", format!("{}:{rest}", dir.display()));
-    }
-    if std::env::var_os("LANG").is_none() {
-        set("LANG", "en_US.UTF-8".into());
-    }
-    // Shell integration: the shell reports prompts and commands (OSC 133) for command blocks.
-    match name {
-        "zsh" if login => {
-            if let Some(dir) = install_integration("zsh", ".zshenv", ZSH_INTEGRATION) {
-                set("LT_ORIG_ZDOTDIR", std::env::var("ZDOTDIR").unwrap_or_default());
-                set("ZDOTDIR", dir.to_string_lossy().into_owned());
-            }
-        }
-        "bash" if login => {
-            if let Some(dir) = install_integration("bash", "litty.bash", BASH_INTEGRATION) {
-                if let Ok(env) = std::env::var("ENV") {
-                    set("LT_ORIG_ENV", env);
-                }
-                set("ENV", dir.join("litty.bash").to_string_lossy().into_owned());
-                argv.push(CString::new("--posix").ok()?);
-            }
-        }
-        "fish" if login => {
-            if let Some(dir) = install_integration("fish", "fish/vendor_conf.d/litty.fish", FISH_INTEGRATION) {
-                let orig = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
-                let rest = if orig.is_empty() { "/usr/local/share:/usr/share" } else { &orig };
-                set("XDG_DATA_DIRS", format!("{}:{rest}", dir.display()));
-                set("LT_ORIG_XDG_DATA_DIRS", orig);
-            }
-        }
-        _ => {}
-    }
-    let envp: Vec<CString> = env.iter().filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok()).collect();
-    let cwd = cwd.and_then(|c| CString::new(c).ok());
-
-    // SAFETY: the child only chdirs and execs (or exits), using data prepared above.
-    match unsafe { forkpty(Some(size), None).ok()? } {
-        ForkptyResult::Parent { master, child } => Some((unsafe { File::from_raw_fd(master.into_raw_fd()) }, child.as_raw())),
-        ForkptyResult::Child => unsafe {
-            if let Some(dir) = &cwd {
-                libc::chdir(dir.as_ptr());
-            }
-            let _ = nix::unistd::execve(&path, &argv, &envp);
-            libc::_exit(127)
-        },
-    }
-}
-
-/// Reader thread: parses PTY output straight into the grid (the lock gives backpressure), then
-/// reaps the child and reports the exit.
-fn spawn_reader(id: usize, mut pty: File, term: Arc<Mutex<Term>>, pending: Arc<AtomicBool>, exited: Arc<AtomicBool>, pid: i32, proxy: EventLoopProxy<Ev>) {
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 1 << 16];
-        loop {
-            let n = match pty.read(&mut buf) {
-                Ok(n) if n > 0 => n,
-                _ => break,
-            };
-            debug_log("out", &buf[..n]);
-            let reply = {
-                let mut t = term.lock().unwrap();
-                let Term { grid, parser, recorder, apc } = &mut *t;
-                apc.split(&buf[..n], |piece| match piece {
-                    graphics::Piece::Text(text) => parser.advance(grid, text),
-                    graphics::Piece::Apc(payload) => grid.apc(payload),
-                });
-                if let Some(r) = recorder {
-                    r.output(&buf[..n]);
-                }
-                std::mem::take(&mut grid.reply)
-            };
-            if !reply.is_empty() {
-                let _ = pty.write_all(&reply);
-            }
-            if !pending.swap(true, Ordering::SeqCst) && proxy.send_event(Ev::Wake(id)).is_err() {
-                return;
-            }
-        }
-        // SAFETY: reaps our own child; the flag stops anyone signalling a recycled pid afterwards.
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        exited.store(true, Ordering::SeqCst);
-        let _ = proxy.send_event(Ev::Exit(id));
-    });
-}
-
-/// pbcopy/pbpaste convert text with the locale's encoding, and an app launched from Finder or the
-/// Dock has no locale: without this, pasted and copied Thai text turns into `?` and mojibake.
-fn clipboard_command(cmd: &str, args: &[&str]) -> Command {
-    let mut c = Command::new(cmd);
-    c.args(args);
-    if ["LANG", "LC_ALL", "LC_CTYPE"].iter().all(|k| std::env::var_os(k).is_none()) {
-        c.env("LANG", "en_US.UTF-8");
-    }
-    c
-}
-
-fn clipboard() -> Option<Vec<u8>> {
-    [("pbpaste", &[][..]), ("wl-paste", &["-n"]), ("xclip", &["-o", "-selection", "clipboard"])]
-        .iter()
-        .find_map(|(cmd, args)| clipboard_command(cmd, args).output().ok().filter(|o| o.status.success()))
-        .map(|o| o.stdout)
-}
-
-fn clipboard_set(text: &[u8]) {
-    for (cmd, args) in [("pbcopy", &[][..]), ("wl-copy", &[]), ("xclip", &["-selection", "clipboard", "-i"])] {
-        let child = clipboard_command(cmd, args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        if let Ok(mut c) = child {
-            if let Some(mut stdin) = c.stdin.take() {
-                let _ = stdin.write_all(text);
-            }
-            // wl-copy is installed on X11 desktops too but fails there: try the next tool.
-            if c.wait().is_ok_and(|s| s.success()) {
-                return;
-            }
-        }
-    }
-}
-
-/// xterm mouse report for the given button `code` (0/1/2 buttons, 3 none, 64/65 wheel, +32 motion).
-fn mouse_report(g: &Grid, code: u8, mods: ModifiersState, col: usize, row: usize, release: bool) -> Vec<u8> {
-    let m = mods.alt_key() as u8 * 8 + mods.control_key() as u8 * 16;
-    if g.mouse_sgr {
-        format!("\x1b[<{};{};{}{}", code + m, col + 1, row + 1, if release { 'm' } else { 'M' }).into_bytes()
-    } else if col >= 223 || row >= 223 {
-        Vec::new()
-    } else {
-        let c = if release { 3 + m } else { code + m };
-        vec![0x1b, b'[', b'M', 32 + c, 33 + col as u8, 33 + row as u8]
-    }
-}
-
-/// The Kitty keyboard protocol's name for a key.
-fn kitty_key(e: &KeyEvent) -> Option<kitty::Key> {
-    use kitty::Key::{Control, Func, Other, Text};
-    let numpad = e.location == KeyLocation::Numpad;
-    let right = e.location == KeyLocation::Right;
-    Some(match &e.key_without_modifiers() {
-        Key::Named(n) if numpad => Other(match n {
-            NamedKey::Enter => 57414,
-            NamedKey::ArrowLeft => 57417,
-            NamedKey::ArrowRight => 57418,
-            NamedKey::ArrowUp => 57419,
-            NamedKey::ArrowDown => 57420,
-            NamedKey::PageUp => 57421,
-            NamedKey::PageDown => 57422,
-            NamedKey::Home => 57423,
-            NamedKey::End => 57424,
-            NamedKey::Insert => 57425,
-            NamedKey::Delete => 57426,
-            NamedKey::Clear => 57427,
-            _ => return None,
-        }),
-        Key::Named(n) => match n {
-            NamedKey::Escape => Control(27),
-            NamedKey::Enter => Control(13),
-            NamedKey::Tab => Control(9),
-            NamedKey::Backspace => Control(127),
-            NamedKey::Space => Text(32, None),
-            NamedKey::Insert => Func(2, '~'),
-            NamedKey::Delete => Func(3, '~'),
-            NamedKey::PageUp => Func(5, '~'),
-            NamedKey::PageDown => Func(6, '~'),
-            NamedKey::ArrowUp => Func(1, 'A'),
-            NamedKey::ArrowDown => Func(1, 'B'),
-            NamedKey::ArrowRight => Func(1, 'C'),
-            NamedKey::ArrowLeft => Func(1, 'D'),
-            NamedKey::Home => Func(1, 'H'),
-            NamedKey::End => Func(1, 'F'),
-            NamedKey::F1 => Func(1, 'P'),
-            NamedKey::F2 => Func(1, 'Q'),
-            NamedKey::F3 => Func(13, '~'),
-            NamedKey::F4 => Func(1, 'S'),
-            NamedKey::F5 => Func(15, '~'),
-            NamedKey::F6 => Func(17, '~'),
-            NamedKey::F7 => Func(18, '~'),
-            NamedKey::F8 => Func(19, '~'),
-            NamedKey::F9 => Func(20, '~'),
-            NamedKey::F10 => Func(21, '~'),
-            NamedKey::F11 => Func(23, '~'),
-            NamedKey::F12 => Func(24, '~'),
-            NamedKey::CapsLock => Other(57358),
-            NamedKey::NumLock => Other(57360),
-            NamedKey::Shift => Other(if right { 57447 } else { 57441 }),
-            NamedKey::Control => Other(if right { 57448 } else { 57442 }),
-            NamedKey::Alt => Other(if right { 57449 } else { 57443 }),
-            NamedKey::Super => Other(if right { 57450 } else { 57444 }),
-            _ => return None,
-        },
-        Key::Character(s) => {
-            let mut chars = s.chars();
-            let c = chars.next().filter(|_| chars.next().is_none())?;
-            if numpad {
-                let code = match c {
-                    '0'..='9' => 57399 + c as u32 - '0' as u32,
-                    '.' => 57409,
-                    '/' => 57410,
-                    '*' => 57411,
-                    '-' => 57412,
-                    '+' => 57413,
-                    '=' => 57415,
-                    _ => return None,
-                };
-                return Some(Other(code));
-            }
-            let shifted = e.text.as_ref().and_then(|t| t.chars().next()).map(|c| c as u32);
-            Text(c.to_lowercase().next().unwrap_or(c) as u32, shifted)
-        }
-        _ => return None,
-    })
-}
-
-/// Modifier bits as the Kitty keyboard protocol (and config keybinds) count them.
-fn kitty_mods(m: ModifiersState) -> u8 {
-    m.shift_key() as u8 * kitty::SHIFT + m.alt_key() as u8 * kitty::ALT + m.control_key() as u8 * kitty::CTRL + m.super_key() as u8 * kitty::SUPER
-}
-
-/// Bytes for a key under the Kitty keyboard protocol `flags`; None to use the legacy encoding.
-fn kitty_bytes(e: &KeyEvent, mods: ModifiersState, flags: u8) -> Option<Vec<u8>> {
-    let kind = match (e.state, e.repeat) {
-        (ElementState::Released, _) => kitty::Kind::Release,
-        (_, true) => kitty::Kind::Repeat,
-        _ => kitty::Kind::Press,
-    };
-    let mut bits = kitty_mods(mods);
-    // A modifier key's own event reports the state after it: set while pressed, clear on release
-    // (winit updates the modifiers after the key event).
-    if let Key::Named(n) = &e.logical_key {
-        let own = match n {
-            NamedKey::Shift => kitty::SHIFT,
-            NamedKey::Alt => kitty::ALT,
-            NamedKey::Control => kitty::CTRL,
-            NamedKey::Super => kitty::SUPER,
-            _ => 0,
-        };
-        bits = if kind == kitty::Kind::Release { bits & !own } else { bits | own };
-    }
-    // Only what the key actually types: with Ctrl or Cmd it types nothing, and Option composes
-    // characters on macOS that are not the key's own text.
-    let text = e.text.as_deref().filter(|_| !mods.alt_key() && !mods.control_key() && !mods.super_key());
-    match kitty_key(e) {
-        Some(key) => kitty::encode(key, bits, kind, flags, text),
-        None => (kind == kitty::Kind::Release).then(Vec::new),
-    }
-}
-
-fn key_bytes(e: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Option<Vec<u8>> {
-    // xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl.
-    let m = 1 + mods.shift_key() as u8 + 2 * mods.alt_key() as u8 + 4 * mods.control_key() as u8;
-    let alt_only = mods.alt_key() && !mods.shift_key() && !mods.control_key();
-    let csi1 = |c: char, ss3: bool| {
-        match (m > 1, ss3) {
-            (true, _) => format!("\x1b[1;{m}{c}"),
-            (false, true) => format!("\x1bO{c}"),
-            (false, false) => format!("\x1b[{c}"),
-        }
-        .into_bytes()
-    };
-    let tilde = |n: u8| if m > 1 { format!("\x1b[{n};{m}~") } else { format!("\x1b[{n}~") }.into_bytes();
-
-    let mut out = match &e.logical_key {
-        Key::Named(n) => match n {
-            // Keys that carry their own modifier encoding never get the Alt/ESC prefix.
-            NamedKey::ArrowUp => return Some(csi1('A', app_cursor)),
-            NamedKey::ArrowDown => return Some(csi1('B', app_cursor)),
-            NamedKey::ArrowRight if alt_only => return Some(b"\x1bf".to_vec()),
-            NamedKey::ArrowLeft if alt_only => return Some(b"\x1bb".to_vec()),
-            NamedKey::ArrowRight => return Some(csi1('C', app_cursor)),
-            NamedKey::ArrowLeft => return Some(csi1('D', app_cursor)),
-            NamedKey::Home => return Some(csi1('H', app_cursor)),
-            NamedKey::End => return Some(csi1('F', app_cursor)),
-            NamedKey::F1 => return Some(csi1('P', true)),
-            NamedKey::F2 => return Some(csi1('Q', true)),
-            NamedKey::F3 => return Some(csi1('R', true)),
-            NamedKey::F4 => return Some(csi1('S', true)),
-            NamedKey::F5 => return Some(tilde(15)),
-            NamedKey::F6 => return Some(tilde(17)),
-            NamedKey::F7 => return Some(tilde(18)),
-            NamedKey::F8 => return Some(tilde(19)),
-            NamedKey::F9 => return Some(tilde(20)),
-            NamedKey::F10 => return Some(tilde(21)),
-            NamedKey::F11 => return Some(tilde(23)),
-            NamedKey::F12 => return Some(tilde(24)),
-            NamedKey::PageUp => return Some(tilde(5)),
-            NamedKey::PageDown => return Some(tilde(6)),
-            NamedKey::Delete => return Some(tilde(3)),
-            NamedKey::Insert => return Some(tilde(2)),
-            NamedKey::Enter => b"\r".to_vec(),
-            NamedKey::Backspace => vec![0x7f],
-            NamedKey::Tab if mods.shift_key() => b"\x1b[Z".to_vec(),
-            NamedKey::Tab => b"\t".to_vec(),
-            NamedKey::Escape => vec![0x1b],
-            NamedKey::Space if mods.control_key() => vec![0],
-            _ => e.text.as_ref()?.as_bytes().to_vec(),
-        },
-        Key::Character(_) => {
-            // With Option held, macOS composes special characters; use the bare key as Meta.
-            let key = if mods.alt_key() { e.key_without_modifiers() } else { e.logical_key.clone() };
-            let Key::Character(s) = key else { return None };
-            let c = s.chars().next()?;
-            if mods.control_key() && s.chars().count() == 1 && c.is_ascii() {
-                match c.to_ascii_lowercase() {
-                    'a'..='z' => vec![c.to_ascii_lowercase() as u8 & 0x1f],
-                    '[' => vec![0x1b],
-                    '\\' => vec![0x1c],
-                    ']' => vec![0x1d],
-                    _ => return None,
-                }
-            } else if mods.alt_key() {
-                s.as_bytes().to_vec()
-            } else {
-                e.text.as_ref()?.as_bytes().to_vec()
-            }
-        }
-        _ => return None,
-    };
-    if mods.alt_key() {
-        out.insert(0, 0x1b);
-    }
-    Some(out)
-}
 
 /// Where the window size and zoom are remembered between runs.
 fn state_file() -> Option<PathBuf> {
@@ -3057,36 +2598,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn run(command: &[&str], cwd: Option<&str>) -> String {
-        let size = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        let command: Vec<String> = command.iter().map(|s| s.to_string()).collect();
-        let (mut master, pid) = spawn_shell(&size, &command, cwd).expect("spawn");
-        let mut out = String::new();
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = master.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            out.push_str(&String::from_utf8_lossy(&buf[..n]));
-        }
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        out
-    }
-
-    #[test]
-    fn spawns_in_cwd_with_terminal_environment() {
-        // Run from a multi-threaded test harness on purpose: tabs are opened after threads exist.
-        let out = run(&["sh", "-c", "pwd -P; echo $TERM $COLORTERM"], Some("/tmp"));
-        assert!(out.contains("tmp"), "{out:?}");
-        assert!(out.contains("xterm-256color truecolor"), "{out:?}");
-    }
-
-    #[test]
-    fn missing_program_fails_cleanly() {
-        let size = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        assert!(spawn_shell(&size, &["definitely-not-a-program-xyz".to_string()], None).is_none());
-    }
 
     fn ids(n: &Node) -> Vec<usize> {
         let mut v = Vec::new();

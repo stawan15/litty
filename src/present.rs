@@ -17,17 +17,33 @@ mod other {
     use super::*;
     use std::num::NonZeroU32;
 
-    pub struct Presenter(softbuffer::Surface<Arc<Window>, Arc<Window>>);
+    pub struct Presenter {
+        surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+        warned: bool,
+    }
 
     impl Presenter {
         pub fn new(window: &Arc<Window>) -> Self {
-            let ctx = softbuffer::Context::new(window.clone()).unwrap();
-            Presenter(softbuffer::Surface::new(&ctx, window.clone()).unwrap())
+            let surface = softbuffer::Context::new(window.clone())
+                .and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()))
+                .map_err(|e| eprintln!("litty: softbuffer init failed: {e}"))
+                .ok();
+            Presenter { surface, warned: false }
+        }
+
+        fn warn(warned: &mut bool, action: &str, err: impl std::fmt::Display) {
+            if !*warned {
+                eprintln!("litty: surface {action} failed: {err}");
+                *warned = true;
+            }
         }
 
         pub fn resize(&mut self, w: usize, h: usize) {
+            let Some(surface) = &mut self.surface else { return };
             if let (Some(w), Some(h)) = (NonZeroU32::new(w as u32), NonZeroU32::new(h as u32)) {
-                self.0.resize(w, h).unwrap();
+                if let Err(e) = surface.resize(w, h) {
+                    Self::warn(&mut self.warned, "resize", e);
+                }
             }
         }
 
@@ -42,10 +58,20 @@ mod other {
             if damage.is_none() {
                 return;
             }
-            let mut buf = self.0.buffer_mut().unwrap();
+            let Some(surface) = &mut self.surface else { return };
+            let mut buf = match surface.buffer_mut() {
+                Ok(b) => b,
+                Err(e) => {
+                    Self::warn(&mut self.warned, "buffer", e);
+                    return;
+                }
+            };
             if buf.len() == fb.len() {
                 buf.copy_from_slice(fb);
-                buf.present().unwrap();
+                match buf.present() {
+                    Ok(()) => self.warned = false,
+                    Err(e) => Self::warn(&mut self.warned, "present", e),
+                }
             }
         }
     }
