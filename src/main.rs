@@ -60,7 +60,9 @@ pub(crate) fn debug_log(tag: &str, bytes: &[u8]) {
         Some((Mutex::new(File::create(path).ok()?), Instant::now()))
     });
     if let Some((file, t0)) = log {
-        let _ = writeln!(file.lock().unwrap(), "{:>9.3} {tag} {:?}", t0.elapsed().as_secs_f32(), String::from_utf8_lossy(bytes));
+        if let Ok(mut f) = file.lock() {
+            let _ = writeln!(f, "{:>9.3} {tag} {:?}", t0.elapsed().as_secs_f32(), String::from_utf8_lossy(bytes));
+        }
     }
 }
 

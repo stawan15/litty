@@ -208,3 +208,31 @@ pub fn key_bytes(e: &KeyEvent, mods: ModifiersState, app_cursor: bool) -> Option
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_report_formats_sgr_and_legacy() {
+        let mut g = Grid::new(80, 24);
+        let none = ModifiersState::empty();
+        // Legacy X10 encoding: 1-based coords + 32.
+        assert_eq!(mouse_report(&g, 0, none, 4, 9, false), b"\x1b[M \x25\x2a");
+        assert_eq!(mouse_report(&g, 0, none, 4, 9, true), b"\x1b[M#\x25\x2a");
+        // Coordinates >= 223 cannot be encoded in legacy X10.
+        assert!(mouse_report(&g, 0, none, 223, 0, false).is_empty());
+
+        g.mouse_sgr = true;
+        let mods = ModifiersState::ALT | ModifiersState::CONTROL;
+        assert_eq!(mouse_report(&g, 0, mods, 4, 9, false), b"\x1b[<24;5;10M");
+        assert_eq!(mouse_report(&g, 0, mods, 4, 9, true), b"\x1b[<24;5;10m");
+    }
+
+    #[test]
+    fn kitty_mods_maps_all_modifiers() {
+        let all = ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::CONTROL | ModifiersState::SUPER;
+        assert_eq!(kitty_mods(ModifiersState::empty()), 0);
+        assert_eq!(kitty_mods(all), kitty::SHIFT | kitty::ALT | kitty::CTRL | kitty::SUPER);
+    }
+}

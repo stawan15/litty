@@ -17,7 +17,10 @@ mod other {
     use super::*;
     use std::num::NonZeroU32;
 
-    pub struct Presenter(Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>);
+    pub struct Presenter {
+        surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+        warned: bool,
+    }
 
     impl Presenter {
         pub fn new(window: &Arc<Window>) -> Self {
@@ -25,14 +28,21 @@ mod other {
                 .and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()))
                 .map_err(|e| eprintln!("litty: softbuffer init failed: {e}"))
                 .ok();
-            Presenter(surface)
+            Presenter { surface, warned: false }
+        }
+
+        fn warn(warned: &mut bool, action: &str, err: impl std::fmt::Display) {
+            if !*warned {
+                eprintln!("litty: surface {action} failed: {err}");
+                *warned = true;
+            }
         }
 
         pub fn resize(&mut self, w: usize, h: usize) {
-            let Some(surface) = &mut self.0 else { return };
+            let Some(surface) = &mut self.surface else { return };
             if let (Some(w), Some(h)) = (NonZeroU32::new(w as u32), NonZeroU32::new(h as u32)) {
                 if let Err(e) = surface.resize(w, h) {
-                    eprintln!("litty: surface resize failed: {e}");
+                    Self::warn(&mut self.warned, "resize", e);
                 }
             }
         }
@@ -48,12 +58,19 @@ mod other {
             if damage.is_none() {
                 return;
             }
-            let Some(surface) = &mut self.0 else { return };
-            let Ok(mut buf) = surface.buffer_mut() else { return };
+            let Some(surface) = &mut self.surface else { return };
+            let mut buf = match surface.buffer_mut() {
+                Ok(b) => b,
+                Err(e) => {
+                    Self::warn(&mut self.warned, "buffer", e);
+                    return;
+                }
+            };
             if buf.len() == fb.len() {
                 buf.copy_from_slice(fb);
-                if let Err(e) = buf.present() {
-                    eprintln!("litty: surface present failed: {e}");
+                match buf.present() {
+                    Ok(()) => self.warned = false,
+                    Err(e) => Self::warn(&mut self.warned, "present", e),
                 }
             }
         }

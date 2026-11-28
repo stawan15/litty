@@ -219,7 +219,7 @@ pub fn spawn_reader(id: usize, mut pty: File, term: Arc<Mutex<Term>>, pending: A
             };
             debug_log("out", &buf[..n]);
             let reply = {
-                let mut t = term.lock().unwrap();
+                let Ok(mut t) = term.lock() else { break };
                 let Term { grid, parser, recorder, apc } = &mut *t;
                 apc.split(&buf[..n], |piece| match piece {
                     graphics::Piece::Text(text) => parser.advance(grid, text),
