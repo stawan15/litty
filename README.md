@@ -1,3 +1,5 @@
+> **Read-only mirror:** Development happens on [GitLab](https://gitlab.com/sutipojr/litty). This GitHub repository is mirrored automatically; please open issues and merge requests on GitLab.
+
 <p align="center">
   <img src="packaging/litty.png" alt="" width="128"><br>
   <picture>
