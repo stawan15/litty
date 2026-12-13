@@ -1,0 +1,20 @@
+image: rust:latest
+
+stages:
+  - test
+
+test:
+  stage: test
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends pkg-config libssl-dev
+  script:
+    - cargo clippy --all-targets
+    - cargo build --release
+    - cargo test --release
+  cache:
+    key:
+      files:
+        - Cargo.lock
+    paths:
+      - target/
