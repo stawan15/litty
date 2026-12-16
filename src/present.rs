@@ -55,9 +55,7 @@ mod other {
         }
 
         pub fn present(&mut self, fb: &[u32], damage: Option<(usize, usize)>) {
-            if damage.is_none() {
-                return;
-            }
+            let Some((d0, d1)) = damage else { return };
             let Some(surface) = &mut self.surface else { return };
             let mut buf = match surface.buffer_mut() {
                 Ok(b) => b,
@@ -66,12 +64,26 @@ mod other {
                     return;
                 }
             };
-            if buf.len() == fb.len() {
-                buf.copy_from_slice(fb);
-                match buf.present() {
-                    Ok(()) => self.warned = false,
-                    Err(e) => Self::warn(&mut self.warned, "present", e),
-                }
+            if buf.len() != fb.len() {
+                return;
+            }
+            let width = buf.width().get() as usize;
+            let height = buf.height().get() as usize;
+            if width == 0 || fb.len() != width * height {
+                return;
+            }
+            // A new/unknown buffer has unspecified contents; otherwise it still holds an older
+            // complete frame, so only the damaged rows need copying.
+            let (r0, r1) = if buf.age() == 0 { (0, height) } else { (d0.min(height), d1.min(height)) };
+            if r0 >= r1 {
+                return;
+            }
+            buf[r0 * width..r1 * width].copy_from_slice(&fb[r0 * width..r1 * width]);
+            let Ok(h) = u32::try_from(r1 - r0) else { return };
+            let rect = [softbuffer::Rect { x: 0, y: r0 as u32, width: buf.width(), height: NonZeroU32::new(h).unwrap() }];
+            match buf.present_with_damage(&rect) {
+                Ok(()) => self.warned = false,
+                Err(e) => Self::warn(&mut self.warned, "present", e),
             }
         }
     }
