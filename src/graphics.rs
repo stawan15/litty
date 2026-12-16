@@ -219,14 +219,14 @@ fn base64(data: &[u8]) -> Option<Vec<u8>> {
 
 /// A PNG as straight RGBA: (width, height, pixels).
 pub fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), &'static str> {
-    let mut dec = png::Decoder::new(bytes);
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = dec.read_info().map_err(|_| "EBADPNG:not a PNG")?;
     let (w, h) = (reader.info().width as usize, reader.info().height as usize);
     if w > MAX_SIDE || h > MAX_SIDE {
         return Err("EFBIG:image too large");
     }
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("EFBIG:PNG too large")?];
     let info = reader.next_frame(&mut buf).map_err(|_| "EBADPNG:bad PNG data")?;
     buf.truncate(info.buffer_size());
     let rgba = match info.color_type {
