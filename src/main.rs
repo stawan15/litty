@@ -184,6 +184,8 @@ struct Tab {
     root: Node,
     /// Id of the focused pane.
     active: usize,
+    /// Cached title of the active pane (empty titles shown as "shell"), updated on pane wakes.
+    title: String,
     zoom: bool,
     layout: Vec<(usize, Rect)>,
     dividers: Vec<Divider>,
@@ -515,49 +517,16 @@ impl Win {
 
     fn redraw(&mut self) {
         if self.occluded {
-            // Nothing to paint, but the (native) tab title and OSC 52 copies still apply.
-            let (mut title, mut clip) = (None, None);
-            let tab = &self.tabs[self.active];
-            for pane in &tab.panes {
-                pane.pending.store(false, Ordering::SeqCst);
-                let mut t = pane.term.lock().unwrap();
-                clip = clip.or(t.grid.clip.take());
-                if pane.id == tab.active {
-                    title = t.grid.title.take();
-                }
-            }
-            if let (Some(title), Some(w)) = (title, &self.window) {
-                w.set_title(&title);
-            }
-            if let Some(clip) = clip {
-                clipboard_set(&clip);
-            }
             return;
         }
-        // Titles for the tab bar, taken before locking any pane (never hold two locks).
-        let titles: Vec<String> = if self.tabs.len() > 1 {
-            self.tabs
-                .iter()
-                .map(|t| {
-                    let title = t.panes.iter().find(|p| p.id == t.active).map(|p| p.term.lock().unwrap().grid.tab_title.clone()).unwrap_or_default();
-                    if title.is_empty() { "shell".to_string() } else { title }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Titles for the tab bar come from per-tab caches kept up to date by pane wakes, so
+        // inactive tabs never need their grids locked while the active tab is drawing.
+        let titles: Vec<String> = if self.tabs.len() > 1 { self.tabs.iter().map(|t| t.title.clone()).collect() } else { Vec::new() };
         let paste = self.pending_paste.as_ref().map(|p| format!("paste {} line{}? Enter: paste · Esc: cancel", p.1, if p.1 == 1 { "" } else { "s" }));
         let notice = paste.or_else(|| self.flash.as_ref().map(|f| f.0.clone())).or_else(|| self.update_notice());
         let rec = format!("● rec · {} to stop", if cfg!(target_os = "macos") { "⌘⇧R" } else { "Ctrl+Shift+R" });
-        let mut clip = None;
-        for pane in self.tabs.iter().flat_map(|t| &t.panes) {
-            pane.pending.store(false, Ordering::SeqCst);
-            let mut t = pane.term.lock().unwrap();
-            clip = clip.or(t.grid.clip.take());
-        }
         let (Some(win), Some(presenter), Some(r)) = (&self.window, &mut self.presenter, &mut self.renderer) else { return };
         let tab = &self.tabs[self.active];
-        let mut title = None;
         let mut cursor = (0, 0);
         for (id, rect) in &tab.layout {
             let Some(pane) = tab.panes.iter().find(|p| p.id == *id) else { continue };
@@ -567,7 +536,6 @@ impl Win {
             let view = PaneView { rect: *rect, focused, cursor_on, find: if focused { self.find.as_deref() } else { None }, notice: if t.recorder.is_some() { Some(&rec) } else if focused { notice.as_deref() } else { None } };
             r.draw_pane(&mut t.grid, &view);
             if focused {
-                title = t.grid.title.take();
                 cursor = r.cursor_px(&t.grid, *rect);
             }
         }
@@ -586,12 +554,6 @@ impl Win {
         presenter.present(&r.fb, damage);
         if cfg!(target_os = "macos") {
             self.trim_at = Some(Instant::now() + TRIM_AFTER);
-        }
-        if let Some(title) = title {
-            win.set_title(&title);
-        }
-        if let Some(clip) = clip {
-            clipboard_set(&clip);
         }
         if cursor != self.ime_pos {
             self.ime_pos = cursor;
@@ -631,7 +593,7 @@ impl Win {
     fn new_tab(&mut self, command: &[String], cwd: Option<String>) {
         let Some(pane) = self.spawn_pane(command, cwd.as_deref()) else { return };
         let id = pane.id;
-        self.tabs.push(Tab { panes: vec![pane], root: Node::Leaf(id), active: id, zoom: false, layout: Vec::new(), dividers: Vec::new() });
+        self.tabs.push(Tab { panes: vec![pane], root: Node::Leaf(id), active: id, title: "shell".to_string(), zoom: false, layout: Vec::new(), dividers: Vec::new() });
         self.relayout();
         self.activate(self.tabs.len() - 1);
     }
@@ -726,6 +688,7 @@ impl Win {
             self.report_focus(true);
         }
         let title = self.term().lock().unwrap().grid.win_title.clone();
+        self.refresh_tab_title(self.active);
         if let Some(w) = &self.window {
             w.set_title(if title.is_empty() { "litty" } else { &title });
         }
@@ -744,6 +707,7 @@ impl Win {
             r.clear();
         }
         let title = self.term().lock().unwrap().grid.win_title.clone();
+        self.refresh_tab_title(i);
         if let Some(w) = &self.window {
             w.set_title(if title.is_empty() { "litty" } else { &title });
         }
@@ -782,6 +746,8 @@ impl Win {
                 if t == self.active {
                     let active = self.active;
                     self.activate(active);
+                } else {
+                    self.refresh_tab_title(t);
                 }
             }
             None => self.close_tab_at(t),
@@ -1896,6 +1862,54 @@ impl Win {
         win
     }
 
+    /// Handle output arriving in pane `id`: clear its wake flag, take any pending clipboard/title
+    /// updates, refresh the cached tab title, and redraw only when something visible changed.
+    fn on_pane_wake(&mut self, id: usize) {
+        let Some(ti) = self.tabs.iter().position(|t| t.panes.iter().any(|p| p.id == id)) else { return };
+        let pane_active = self.tabs[ti].active == id;
+        let (clip, raw_tab_title, raw_title) = {
+            let tab = &self.tabs[ti];
+            let Some(pane) = tab.panes.iter().find(|p| p.id == id) else { return };
+            pane.pending.store(false, Ordering::SeqCst);
+            let mut t = pane.term.lock().unwrap();
+            let clip = t.grid.clip.take();
+            let raw_title = t.grid.title.take();
+            let raw_tab_title = if pane_active { t.grid.tab_title.clone() } else { String::new() };
+            (clip, raw_tab_title, raw_title)
+        };
+        if let Some(clip) = clip {
+            clipboard_set(&clip);
+        }
+        let mut redraw = ti == self.active;
+        if pane_active {
+            let title = if raw_tab_title.is_empty() { "shell".to_string() } else { raw_tab_title };
+            if self.tabs[ti].title != title {
+                self.tabs[ti].title = title;
+                redraw |= self.tabs.len() > 1;
+            }
+            if ti == self.active
+                && let Some(title) = raw_title
+                && let Some(w) = &self.window
+            {
+                w.set_title(&title);
+            }
+        }
+        if redraw && !self.occluded {
+            self.redraw_soon();
+        }
+    }
+
+    /// Refresh a tab's cached title from its active pane.
+    fn refresh_tab_title(&mut self, ti: usize) {
+        let Some(tab) = self.tabs.get(ti) else { return };
+        let Some(pane) = tab.panes.iter().find(|p| p.id == tab.active) else { return };
+        let raw = pane.term.lock().unwrap().grid.tab_title.clone();
+        let title = if raw.is_empty() { "shell".to_string() } else { raw };
+        if let Some(tab) = self.tabs.get_mut(ti) {
+            tab.title = title;
+        }
+    }
+
     /// A program in the visible tab is inside a synchronized update: hold the frame, but not for long.
     fn sync_holds(&self) -> bool {
         self.tab().panes.iter().any(|p| p.term.lock().unwrap().grid.sync_since.is_some_and(|t| t.elapsed() < SYNC_MAX))
@@ -2446,8 +2460,8 @@ impl ApplicationHandler<Ev> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: Ev) {
         match ev {
             Ev::Wake(id) => {
-                for w in self.wins.values().filter(|w| w.owns(id)) {
-                    w.redraw_soon();
+                if let Some(w) = self.wins.values_mut().find(|w| w.owns(id)) {
+                    w.on_pane_wake(id);
                 }
             }
             Ev::Exit(id) => {
