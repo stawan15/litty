@@ -2,6 +2,11 @@ image: rust:latest
 
 stages:
   - test
+  - build
+  - publish
+
+variables:
+  CARGO_TERM_COLOR: always
 
 test:
   stage: test
@@ -36,3 +41,192 @@ renovate:
     LOG_LEVEL: info
   script:
     - renovate
+
+# Release jobs below run only on v* tags, like .github/workflows/release.yml.
+verify_tag:
+  stage: test
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
+  script:
+    - |
+      VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+      if [ "v$VERSION" != "$CI_COMMIT_TAG" ]; then
+        echo "Tag $CI_COMMIT_TAG does not match Cargo.toml version $VERSION" >&2
+        exit 1
+      fi
+
+macos:
+  stage: build
+  tags:
+    - saas-macos-medium-m1
+  image: macos-26-xcode-26
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
+  before_script:
+    - |
+      if ! command -v cargo >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+        . "$HOME/.cargo/env"
+      fi
+      # Optional Developer ID signing: set MACOS_CERT_P12 (base64 .p12) and MACOS_CERT_PASSWORD.
+      if [ -n "${MACOS_CERT_P12:-}" ]; then
+        echo "$MACOS_CERT_P12" | base64 -D > cert.p12
+        security create-keychain -p ci build.keychain
+        security default-keychain -s build.keychain
+        security unlock-keychain -p ci build.keychain
+        security import cert.p12 -k build.keychain -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
+        security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain >/dev/null
+        rm cert.p12
+        SIGN_ID=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -1)
+        export SIGN_ID
+      fi
+  script:
+    - cargo test --release
+    - packaging/build-app.sh
+  artifacts:
+    paths:
+      - dist/*.dmg
+      - dist/*.tar.gz
+    expire_in: 1 week
+
+.linux_build:
+  stage: build
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
+  before_script:
+    - |
+      apt-get update
+      apt-get install -y --no-install-recommends pkg-config libssl-dev ncurses-bin
+      if ! command -v cargo >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+        . "$HOME/.cargo/env"
+      fi
+      cargo install --locked cargo-deb cargo-generate-rpm
+  script:
+    - |
+      VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+      cargo build --release
+      mkdir -p out "litty-$VERSION-$TARGET"
+      d="litty-$VERSION-$TARGET"
+      cp target/release/litty README.md LICENSE packaging/litty.desktop packaging/litty.png packaging/litty.terminfo "$d/"
+      tar -czf "out/$d.tar.gz" "$d"
+      tic -x -o target/terminfo packaging/litty.terminfo
+      cargo deb --no-build --output out/
+      cargo generate-rpm --output out/
+  artifacts:
+    paths:
+      - out/*
+    expire_in: 1 week
+
+linux_x86_64:
+  extends: .linux_build
+  tags:
+    - saas-linux-small-amd64
+  variables:
+    TARGET: x86_64-unknown-linux-gnu
+
+linux_aarch64:
+  extends: .linux_build
+  tags:
+    - saas-linux-small-arm64
+  variables:
+    TARGET: aarch64-unknown-linux-gnu
+
+publish:
+  stage: publish
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
+  dependencies:
+    - macos
+    - linux_x86_64
+    - linux_aarch64
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends jq
+  script:
+    - |
+      set -eu
+      VERSION="${CI_COMMIT_TAG#v}"
+      mkdir -p artifacts
+      cp dist/*.dmg dist/*.tar.gz artifacts/
+      cp out/* artifacts/
+
+      # Optional: sign artifacts for the self-updater when LITTY_SIGNING_KEY is set.
+      if [ -n "${LITTY_SIGNING_KEY:-}" ]; then
+        cargo run --release --example sign -- artifacts/*.dmg artifacts/*.tar.gz artifacts/*.deb artifacts/*.rpm
+      fi
+
+      (cd artifacts && sha256sum * > SHA256SUMS)
+      packaging/render.sh "$VERSION" artifacts/SHA256SUMS manifests
+      cp manifests/PKGBUILD manifests/cask.rb manifests/formula.rb artifacts/
+
+      # Publish every artifact to the generic package registry and link it from the release.
+      for f in artifacts/*; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f")
+        echo "Uploading $name"
+        curl --fail --silent --show-error \
+          --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          --upload-file "$f" \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/litty/$VERSION/$name"
+      done
+
+      PREV=$(git describe --tags --abbrev=0 "${CI_COMMIT_TAG}^" 2>/dev/null || true)
+      if [ -n "$PREV" ]; then
+        NOTES=$(git log --pretty=format:"- %s" "$PREV..$CI_COMMIT_TAG")
+      else
+        NOTES=$(git log -10 --pretty=format:"- %s")
+      fi
+      printf "## Changes\n\n%s\n" "$NOTES" > release-notes.md
+
+      LINKS="["
+      first=1
+      for f in artifacts/*; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f")
+        url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/litty/$VERSION/$name"
+        entry=$(jq -cn --arg name "$name" --arg url "$url" '{name: $name, url: $url, link_type: "package"}')
+        if [ "$first" -eq 1 ]; then
+          LINKS="$LINKS$entry"
+          first=0
+        else
+          LINKS="$LINKS,$entry"
+        fi
+      done
+      LINKS="$LINKS]"
+      jq -n \
+        --arg tag "$CI_COMMIT_TAG" \
+        --arg name "litty $VERSION" \
+        --rawfile description release-notes.md \
+        --argjson links "$LINKS" \
+        '{tag_name: $tag, name: $name, description: $description, assets: {links: $links}}' > release.json
+      curl --fail --silent --show-error \
+        --request POST \
+        --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        --header "Content-Type: application/json" \
+        --data @release.json \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
+
+      # Optional integrations (same CI/CD variables as the GitHub workflow secrets).
+      if [ -n "${WEBSITE_DEPLOY_HOOK:-}" ]; then
+        curl -fsS -X POST "$WEBSITE_DEPLOY_HOOK" -o /dev/null
+      fi
+      if [ -n "${TAP_TOKEN:-}" ]; then
+        rm -rf tap
+        git clone "https://x-access-token:$TAP_TOKEN@github.com/stawan15/homebrew-tap" tap
+        mkdir -p tap/Casks tap/Formula
+        cp manifests/cask.rb tap/Casks/litty.rb
+        cp manifests/formula.rb tap/Formula/litty.rb
+        git -C tap config user.name "litty release bot"
+        git -C tap config user.email "actions@github.com"
+        git -C tap add -A
+        if ! git -C tap diff --cached --quiet; then
+          git -C tap commit -m "litty $VERSION"
+          git -C tap push
+        fi
+      fi
+      if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+        cargo publish
+      fi
