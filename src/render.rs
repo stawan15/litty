@@ -3,8 +3,8 @@ use crate::font::{Fonts, Glyph};
 use crate::grid::{BOLD, Cell, CursorShape, Grid, ITALIC, Mark, UL_SHIFT, UL_STYLE, UNDERLINE, ansi, def_bg};
 use crate::theme::theme;
 
-
-
+/// How much of its text colour an unfocused pane keeps (the rest is blended toward the background).
+const UNFOCUSED_PCT: u32 = 80;
 // Tab bar.
 
 
@@ -364,7 +364,7 @@ impl Renderer {
     }
 
     /// Everything outside the panes: divider lines, the rail (single pane only) and the tab bar.
-    pub fn draw_chrome(&mut self, dividers: &[Rect], rail: Option<&Grid>, tabs: &[String], active: usize) {
+    pub fn draw_chrome(&mut self, dividers: &[Rect], rail: Option<&Grid>, tabs: &[String], active: usize, tab_hover: TabHit) {
         let u = self.unit();
         for d in dividers {
             let (w, h) = (d.w.min(u), d.h.min(u));
@@ -376,7 +376,7 @@ impl Renderer {
             self.draw_rail(g);
         }
         if self.bar_h > 0 {
-            self.draw_tabs(tabs, active);
+            self.draw_tabs(tabs, active, tab_hover);
         }
     }
 
@@ -416,7 +416,7 @@ impl Renderer {
             };
             let (fg, bg) = if g.reverse_screen { (bg, fg) } else { (fg, bg) };
             // Unfocused panes are dimmed.
-            if focused { (fg, bg) } else { (mix_color(fg, bg, 90), bg) }
+            if focused { (fg, bg) } else { (mix_color(fg, bg, UNFOCUSED_PCT), bg) }
         };
         let thick = (ch / 16).clamp(1, 3);
         let mut tmp = std::mem::take(&mut self.tmp);
@@ -473,7 +473,7 @@ impl Renderer {
             let (cx0, u) = (ox + cursor_x * cw, self.unit());
             if !focused {
                 // Hollow block so an inactive pane still shows where its cursor is.
-                let cell_fg = mix_color(line[cursor_x].fg, def_bg(), 90);
+                let cell_fg = mix_color(line[cursor_x].fg, def_bg(), UNFOCUSED_PCT);
                 self.fill(cx0, oy, cw, u, cell_fg);
                 self.fill(cx0, oy + ch - u, cw, u, cell_fg);
                 self.fill(cx0, oy, u, ch, cell_fg);
@@ -560,17 +560,22 @@ impl Renderer {
         }
     }
 
-    fn draw_tabs(&mut self, titles: &[String], active: usize) {
+    fn draw_tabs(&mut self, titles: &[String], active: usize, hover: TabHit) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
         let (tw, plus) = self.tab_widths(titles.len());
         self.fill(0, 0, self.w, self.bar_h, theme().bar_bg);
         let ty = (self.bar_h - ch) / 2;
+        // Hover feedback: a subtle tint toward the foreground for inactive tabs and controls.
+        let hover_bg = mix_color(theme().bar_bg, theme().fg, 88);
         for (i, title) in titles.iter().enumerate() {
             let x = i * tw;
             let on = i == active;
+            let close_hover = hover == TabHit::Close(i);
             if on {
                 self.fill(x, 0, tw, self.bar_h, def_bg());
                 self.fill(x, 0, tw, 2 * u, theme().accent);
+            } else if hover == TabHit::Tab(i) || close_hover {
+                self.fill(x, 0, tw, self.bar_h, hover_bg);
             }
             let room = (tw / cw).saturating_sub(5).max(1);
             let label: String = if title.chars().count() > room {
@@ -580,10 +585,23 @@ impl Renderer {
             };
             let color = if on { theme().tab_text_active } else { theme().tab_text };
             self.text(&label, x + 2 * cw, ty, color);
-            self.text("×", x + tw - 2 * cw, ty, theme().tab_text);
+            // The close button is visible on the active tab too, and turns red under the pointer.
+            let close_color = if close_hover {
+                theme().fail_text
+            } else if on {
+                theme().tab_text_active
+            } else {
+                theme().tab_text
+            };
+            self.text("×", x + tw.saturating_sub(2 * cw), ty, close_color);
         }
         let px = titles.len() * tw;
-        self.text("+", px + (plus.saturating_sub(cw)) / 2, ty, theme().tab_text);
+        let new_hover = hover == TabHit::New;
+        if new_hover && px < self.w {
+            self.fill(px, 0, plus.min(self.w - px), self.bar_h, hover_bg);
+        }
+        let plus_color = if new_hover { theme().tab_text_active } else { theme().tab_text };
+        self.text("+", px + (plus.saturating_sub(cw)) / 2, ty, plus_color);
     }
 
     fn draw_find_bar(&mut self, g: &Grid, query: &str, rect: Rect) {
