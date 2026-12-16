@@ -55,13 +55,17 @@ verify_tag:
         exit 1
       fi
 
+# Enable by setting MACOS_RUNNER_TAG to a runner tag available to the project:
+#   - GitLab-hosted macOS (Premium/Ultimate/open-source): saas-macos-medium-m1
+#   - Self-hosted Mac runner: its tag, e.g. macos-local
+# Leave unset on GitLab Free without a self-hosted macOS runner; Linux releases still publish.
 macos:
   stage: build
   tags:
-    - saas-macos-medium-m1
+    - $MACOS_RUNNER_TAG
   image: macos-26-xcode-26
   rules:
-    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]/ && $MACOS_RUNNER_TAG'
   before_script:
     - |
       if ! command -v cargo >/dev/null 2>&1; then
@@ -136,10 +140,6 @@ publish:
   stage: publish
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
-  dependencies:
-    - macos
-    - linux_x86_64
-    - linux_aarch64
   variables:
     GIT_DEPTH: "0"
   before_script:
@@ -148,9 +148,12 @@ publish:
   script:
     - |
       set -eu
+      shopt -s nullglob
       VERSION="${CI_COMMIT_TAG#v}"
       mkdir -p artifacts
-      cp dist/*.dmg dist/*.tar.gz artifacts/
+      for f in dist/*.dmg dist/*.tar.gz; do
+        [ -f "$f" ] && cp "$f" artifacts/
+      done
       cp out/* artifacts/
 
       # Optional: sign artifacts for the self-updater when LITTY_SIGNING_KEY is set.
@@ -159,8 +162,12 @@ publish:
       fi
 
       (cd artifacts && sha256sum * > SHA256SUMS)
-      packaging/render.sh "$VERSION" artifacts/SHA256SUMS manifests
-      cp manifests/PKGBUILD manifests/cask.rb manifests/formula.rb artifacts/
+      if [ -f "artifacts/litty-$VERSION-macos-universal.dmg" ]; then
+        packaging/render.sh "$VERSION" artifacts/SHA256SUMS manifests
+        cp manifests/PKGBUILD manifests/cask.rb manifests/formula.rb artifacts/
+      else
+        echo "No macOS .dmg artifact; skipping Homebrew/AUR manifests"
+      fi
 
       # Publish every artifact to the generic package registry and link it from the release.
       for f in artifacts/*; do
@@ -213,7 +220,7 @@ publish:
       if [ -n "${WEBSITE_DEPLOY_HOOK:-}" ]; then
         curl -fsS -X POST "$WEBSITE_DEPLOY_HOOK" -o /dev/null
       fi
-      if [ -n "${TAP_TOKEN:-}" ]; then
+      if [ -n "${TAP_TOKEN:-}" ] && [ -f "artifacts/cask.rb" ]; then
         rm -rf tap
         git clone "https://x-access-token:$TAP_TOKEN@github.com/stawan15/homebrew-tap" tap
         mkdir -p tap/Casks tap/Formula

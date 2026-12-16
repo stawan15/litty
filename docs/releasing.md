@@ -31,6 +31,7 @@ want them available on tags, either protect the tag pattern `v*` or leave them *
 
 | Variable | Purpose |
 | --- | --- |
+| `MACOS_RUNNER_TAG` | Enables the macOS job. Set to `saas-macos-medium-m1` if the project has GitLab-hosted macOS runners (Premium/Ultimate/open-source), or to a self-hosted Mac runner tag (for example `macos-local`). When unset, the pipeline publishes Linux artifacts only. |
 | `LITTY_SIGNING_KEY` | Ed25519 seed hex; writes `.sig` files for the self-updater |
 | `MACOS_CERT_P12` | Base64-encoded Developer ID `.p12` to sign/notarize the macOS app |
 | `MACOS_CERT_PASSWORD` | Password for `MACOS_CERT_P12` |
@@ -39,8 +40,13 @@ want them available on tags, either protect the tag pattern `v*` or leave them *
 | `TAP_TOKEN` | GitHub token with `repo` scope to update `stawan15/homebrew-tap` |
 | `CARGO_REGISTRY_TOKEN` | Token to run `cargo publish` |
 
-Without these variables the pipeline still builds and publishes an ad-hoc-signed macOS app and
-unsigned checksums; the optional steps are simply skipped.
+Without these variables the pipeline still builds and publishes Linux artifacts and unsigned
+checksums; macOS and the optional steps are skipped. If `MACOS_RUNNER_TAG` is set, the macOS app is
+built and ad-hoc signed unless `MACOS_CERT_P12`/notary credentials are configured.
+
+> GitLab.com hosted macOS runners require a Premium/Ultimate plan or the GitLab open-source program.
+> On GitLab Free, either leave `MACOS_RUNNER_TAG` unset for Linux-only releases, or install
+> `gitlab-runner` on a Mac and register it with a tag such as `macos-local`.
 
 ## Note on install URLs
 
