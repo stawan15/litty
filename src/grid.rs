@@ -204,6 +204,8 @@ pub struct Grid {
     /// Renderer bookkeeping for incremental drawing of this grid.
     pub drawn_cursor_row: usize,
     pub drawn_scroll: usize,
+    /// Whole-screen lines scrolled up since the last draw, for shifting framebuffer rows.
+    pub scroll_shift: usize,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
     /// Mode 1004: report focus in/out to the application.
@@ -304,6 +306,7 @@ impl Grid {
             cursor_blink: default_cursor().1,
             drawn_cursor_row: 0,
             drawn_scroll: 0,
+            scroll_shift: 0,
             app_cursor: false,
             bracketed_paste: false,
             focus_events: false,
@@ -357,6 +360,7 @@ impl Grid {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         // The window system often repeats Resized with an unchanged size; nothing to do then.
+        self.scroll_shift = 0;
         if (cols, rows) == (self.cols, self.rows) {
             self.dirty.fill(true);
             return;
@@ -935,6 +939,9 @@ impl Grid {
 
     fn scroll_up(&mut self, n: usize) {
         let n = n.min(self.bot - self.top);
+        if n == 0 {
+            return;
+        }
         let c = self.cols;
         if !self.in_alt && self.top == 0 {
             for r in 0..n {
@@ -942,7 +949,8 @@ impl Grid {
             }
         }
         let blank = self.blank();
-        if self.top == 0 && self.bot == self.rows {
+        let whole = self.top == 0 && self.bot == self.rows;
+        if whole {
             self.off = (self.off + n) % self.rows;
         } else {
             for y in self.top..self.bot - n {
@@ -954,7 +962,18 @@ impl Grid {
             let i = self.at(y, 0);
             self.cells[i..i + c].fill(blank);
         }
-        self.dirty[self.top..self.bot].fill(true);
+        if whole {
+            // Shift pending row changes with the screen; only the new bottom rows are dirty.
+            if n < self.rows {
+                self.dirty.copy_within(n..self.rows, 0);
+                self.dirty[self.rows - n..].fill(true);
+            } else {
+                self.dirty.fill(true);
+            }
+            self.scroll_shift = (self.scroll_shift + n).min(self.rows);
+        } else {
+            self.dirty[self.top..self.bot].fill(true);
+        }
     }
 
     fn scroll_down(&mut self, n: usize) {
@@ -1014,6 +1033,7 @@ impl Grid {
             return;
         }
         self.in_alt = on;
+        self.scroll_shift = 0;
         self.scroll = 0;
         self.graphics.clear_lines(true, 0, u64::MAX);
         std::mem::swap(&mut self.cells, &mut self.alt_cells);

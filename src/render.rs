@@ -190,6 +190,8 @@ pub struct Renderer {
     /// Glyphs are only drawn inside this (x0, y0, x1, y1): one that overhangs its cell would leave
     /// pixels behind that no later repaint of the row erases.
     clip: [usize; 4],
+    #[cfg(test)]
+    painted_rows: usize,
 }
 
 impl Renderer {
@@ -205,6 +207,8 @@ impl Renderer {
             damage: None,
             released: false,
             clip: [0; 4],
+            #[cfg(test)]
+            painted_rows: 0,
         }
     }
 
@@ -285,14 +289,41 @@ impl Renderer {
 
     /// Draw the dirty rows of one pane's grid into `view.rect`.
     pub fn draw_pane(&mut self, g: &mut Grid, view: &PaneView) {
+        let shift = std::mem::take(&mut g.scroll_shift);
         // Dirty flags are indexed by live-screen row. Scrolling the view shifts every row, so a
         // scroll change (or live output while scrolled back) repaints the view; otherwise the
         // scrolled-back view needs no repaint at all (e.g. for a blinking cursor, which is not
         // visible while scrolled back).
-        if g.scroll != g.drawn_scroll || (g.scroll > 0 && g.dirty.iter().any(|&d| d)) {
+        let repaint_all = g.scroll != g.drawn_scroll || (g.scroll > 0 && g.dirty.iter().any(|&d| d));
+        if repaint_all {
             g.dirty.fill(true);
         }
         g.drawn_scroll = g.scroll;
+        if g.scroll == 0 && !repaint_all && shift > 0 {
+            // Streaming output scrolled the whole screen since the last frame: move the existing
+            // pixels up and let only the changed rows repaint on top.
+            if shift < g.rows {
+                self.shift_pane_up(g, view.rect, shift);
+            }
+            // Clear the old cursor highlight at the row it moved to.
+            if g.drawn_cursor_row >= shift && g.drawn_cursor_row - shift < g.rows {
+                g.dirty[g.drawn_cursor_row - shift] = true;
+            }
+            // Overlays drawn over the grid were shifted with the pixels; repaint their old rows.
+            let ch = self.fonts.cell_h.max(1);
+            if view.find.is_some() {
+                let bar_h = self.fonts.cell_h + 4 * self.unit();
+                let r1 = bar_h.div_ceil(ch).min(g.rows);
+                Self::mark_overlay_rows(g, shift, 0, r1);
+            }
+            if let Some(n) = view.notice {
+                let (_, by, _, bh) = self.notice_box(n, view.rect);
+                let top = by.saturating_sub(view.rect.y);
+                let r0 = top / ch;
+                let r1 = ((top + bh).div_ceil(ch)).min(g.rows);
+                Self::mark_overlay_rows(g, shift, r0, r1);
+            }
+        }
         if g.scroll == 0 {
             if g.drawn_cursor_row < g.rows {
                 g.dirty[g.drawn_cursor_row] = true;
@@ -303,6 +334,10 @@ impl Renderer {
         let mut drawn = vec![false; if images { g.rows } else { 0 }];
         for y in 0..g.rows {
             if std::mem::take(&mut g.dirty[y]) {
+                #[cfg(test)]
+                {
+                    self.painted_rows += 1;
+                }
                 self.draw_row(g, y, view);
                 if images {
                     drawn[y] = true;
@@ -329,6 +364,39 @@ impl Renderer {
         }
         if let Some(n) = view.notice {
             self.draw_notice(n, view.rect);
+        }
+    }
+
+    /// Move the pane's cell area up by `shift` text rows (whole-screen scroll in the grid).
+    fn shift_pane_up(&mut self, g: &Grid, rect: Rect, shift: usize) {
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let x0 = rect.x.min(self.w);
+        let x1 = (rect.x + g.cols * cw).min(self.w);
+        let y0 = rect.y.min(self.h);
+        let y1 = (rect.y + g.rows * ch).min(self.h);
+        if x0 >= x1 || y0 >= y1 || shift == 0 || shift >= g.rows {
+            return;
+        }
+        let dy = shift * ch;
+        if dy >= y1 - y0 {
+            return;
+        }
+        let width = x1 - x0;
+        for py in y0..y1 - dy {
+            let src = (py + dy) * self.w + x0;
+            let dst = py * self.w + x0;
+            self.fb.copy_within(src..src + width, dst);
+        }
+        self.mark(y0, y1 - dy);
+    }
+
+    /// Rows occupied by an overlay in the previous frame, after it moved up by `shift` rows.
+    fn mark_overlay_rows(g: &mut Grid, shift: usize, r0: usize, r1: usize) {
+        if r1 <= shift || r0 >= g.rows {
+            return;
+        }
+        for row in r0.saturating_sub(shift)..(r1 - shift).min(g.rows) {
+            g.dirty[row] = true;
         }
     }
 
@@ -859,6 +927,65 @@ mod tests {
         // A cursor blink redraw without any grid change must not touch the history rows.
         r.draw_pane(&mut g, &view);
         assert_eq!(r.take_damage(), None, "idle scrolled-back view must not repaint");
+    }
+
+    #[test]
+    fn streaming_scroll_matches_a_full_repaint_and_only_repaints_a_few_rows() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(400, 400);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        assert!(rows >= 8, "need enough rows for the scroll test, got {rows}");
+        let mut a = Grid::new(cols, rows);
+        let mut b = Grid::new(cols, rows);
+        let mut pa = vte::Parser::new();
+        let mut pb = vte::Parser::new();
+        let setup = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\nnine\r\nten\r\neleven\r\ntwelve\r\n";
+        pa.advance(&mut a, setup.as_bytes());
+        pb.advance(&mut b, setup.as_bytes());
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        r.draw_pane(&mut a, &view);
+        r.take_damage();
+        // Streaming output: scroll one line and print.
+        let more = "alpha\r\n";
+        pa.advance(&mut a, more.as_bytes());
+        pb.advance(&mut b, more.as_bytes());
+        r.painted_rows = 0;
+        r.draw_pane(&mut a, &view);
+        r.take_damage();
+        assert!(r.painted_rows <= 3, "streaming repainted {} of {rows} rows", r.painted_rows);
+        // The incremental framebuffer must match a fresh full render of the same terminal state.
+        let mut r2 = Renderer::new(28.0, 20);
+        r2.resize(400, 400);
+        b.dirty.fill(true);
+        r2.draw_pane(&mut b, &view);
+        assert!(r.fb == r2.fb, "incremental scroll render differs from full repaint");
+    }
+
+    #[test]
+    fn streaming_scroll_with_notice_matches_full_repaint() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(400, 400);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let setup = "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n";
+        let mut a = Grid::new(cols, rows);
+        let mut b = Grid::new(cols, rows);
+        let (mut pa, mut pb) = (vte::Parser::new(), vte::Parser::new());
+        pa.advance(&mut a, setup.as_bytes());
+        pb.advance(&mut b, setup.as_bytes());
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some("notice") };
+        r.draw_pane(&mut a, &view);
+        r.take_damage();
+        pa.advance(&mut a, b"alpha\r\nbeta\r\n");
+        pb.advance(&mut b, b"alpha\r\nbeta\r\n");
+        r.draw_pane(&mut a, &view);
+        r.take_damage();
+        let mut r2 = Renderer::new(28.0, 20);
+        r2.resize(400, 400);
+        b.dirty.fill(true);
+        r2.draw_pane(&mut b, &view);
+        assert!(r.fb == r2.fb, "notice residue after incremental scroll");
     }
 
     #[test]
