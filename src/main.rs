@@ -357,6 +357,8 @@ struct Win {
     /// Divider being dragged (index into the active tab's dividers).
     divider_drag: Option<usize>,
     icon: CursorIcon,
+    /// What the pointer is over in the tab bar, for hover feedback.
+    tab_hover: TabHit,
     /// Find bar query while the bar is open.
     find: Option<String>,
     /// A short message in the corner ("saved ~/Desktop/…cast") and when it goes away.
@@ -572,8 +574,8 @@ impl Win {
         let dividers: Vec<Rect> = tab.dividers.iter().map(|d| d.rect).collect();
         let single = (tab.layout.len() == 1).then(|| tab.panes.iter().find(|p| p.id == tab.active)).flatten();
         match single {
-            Some(pane) => r.draw_chrome(&dividers, Some(&pane.term.lock().unwrap().grid), &titles, self.active),
-            None => r.draw_chrome(&dividers, None, &titles, self.active),
+            Some(pane) => r.draw_chrome(&dividers, Some(&pane.term.lock().unwrap().grid), &titles, self.active, self.tab_hover),
+            None => r.draw_chrome(&dividers, None, &titles, self.active, self.tab_hover),
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(m) = &self.menu {
@@ -1701,7 +1703,13 @@ impl Win {
             }
             return;
         }
-        if let (Some(hit), false) = (self.tab_bar_hit(), self.selecting) {
+        let bar_hit = self.tab_bar_hit();
+        let hover = bar_hit.unwrap_or(TabHit::None);
+        if hover != self.tab_hover {
+            self.tab_hover = hover;
+            self.redraw_soon();
+        }
+        if let (Some(hit), false) = (bar_hit, self.selecting) {
             return self.set_icon(if hit != TabHit::None { CursorIcon::Pointer } else { CursorIcon::Default });
         }
         // Dragging a divider resizes the split.
@@ -1873,6 +1881,7 @@ impl Win {
             rail_drag: false,
             divider_drag: None,
             icon: CursorIcon::Default,
+            tab_hover: TabHit::None,
             find: None,
             flash: None,
             pending_paste: None,
@@ -2005,6 +2014,12 @@ impl Win {
             WindowEvent::Ime(Ime::Commit(text)) => self.send_input(text.as_bytes()),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position.x, position.y),
+            WindowEvent::CursorLeft { .. } => {
+                if self.tab_hover != TabHit::None {
+                    self.tab_hover = TabHit::None;
+                    self.redraw_soon();
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             WindowEvent::DroppedFile(path) => self.paste_bytes(shell_path(&path).as_bytes()),
             _ => {}
