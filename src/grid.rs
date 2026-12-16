@@ -206,6 +206,8 @@ pub struct Grid {
     pub drawn_scroll: usize,
     /// Whole-screen lines scrolled up since the last draw, for shifting framebuffer rows.
     pub scroll_shift: usize,
+    /// The cursor as last painted: (row, col, shape, focused), or None when not visible.
+    pub drawn_cursor: Option<(usize, usize, CursorShape, bool)>,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
     /// Mode 1004: report focus in/out to the application.
@@ -307,6 +309,7 @@ impl Grid {
             drawn_cursor_row: 0,
             drawn_scroll: 0,
             scroll_shift: 0,
+            drawn_cursor: None,
             app_cursor: false,
             bracketed_paste: false,
             focus_events: false,
@@ -361,6 +364,7 @@ impl Grid {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         // The window system often repeats Resized with an unchanged size; nothing to do then.
         self.scroll_shift = 0;
+        self.drawn_cursor = None;
         if (cols, rows) == (self.cols, self.rows) {
             self.dirty.fill(true);
             return;
@@ -1034,6 +1038,7 @@ impl Grid {
         }
         self.in_alt = on;
         self.scroll_shift = 0;
+        self.drawn_cursor = None;
         self.scroll = 0;
         self.graphics.clear_lines(true, 0, u64::MAX);
         std::mem::swap(&mut self.cells, &mut self.alt_cells);
@@ -1159,6 +1164,7 @@ impl Grid {
         self.tabs = default_tabs(self.cols);
         self.saved = (0, 0);
         self.home();
+        self.drawn_cursor = None;
         self.dirty.fill(true);
     }
 
