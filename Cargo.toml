@@ -46,15 +46,15 @@ assets = [
 [dependencies]
 ab_glyph = "0.2.32"
 ed25519-compact = { version = "2", default-features = false }
-nix = { version = "0.31.3", features = ["term", "process", "ioctl"] }
+nix = { version = "0.32.0", features = ["term", "process", "ioctl"] }
 rustybuzz = "0.20.1"
 ttf-parser = "0.25"
-png = "0.17"
-miniz_oxide = "0.8"
+png = "0.18"
+miniz_oxide = "0.9"
 unicode-width = "0.2.2"
 vte = "0.15.0"
 winit = "0.30.13"
-zune-jpeg = "0.4"
+zune-jpeg = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

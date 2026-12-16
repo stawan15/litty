@@ -51,7 +51,7 @@ fn load(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
     }
     use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(20_000).set_max_height(20_000);
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(&data[..], options);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(&data), options);
     let rgba = dec.decode().map_err(|e| format!("bad JPEG ({e:?})"))?;
     let info = dec.info().ok_or("bad JPEG")?;
     let (w, h) = (info.width as usize, info.height as usize);
