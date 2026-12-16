@@ -63,11 +63,12 @@ pub enum TabHit {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blend_glyph(fb: &mut [u32], w: usize, clip: [usize; 4], g: &Glyph, ox: usize, oy: usize, ascent: i32, fg: u32) {
+fn blend_glyph(fb: &mut [u32], w: usize, clip: [usize; 4], g: &Glyph, ox: usize, oy: usize, ascent: i32, fg: u32) -> bool {
     let [cx0, cy0, cx1, cy1] = clip.map(|v| v as i32);
     let gx = ox as i32 + g.m.xmin;
     let gy = oy as i32 + ascent - g.m.ymin - g.m.height as i32;
     let (fr, fgc, fb_) = ((fg >> 16) & 255, (fg >> 8) & 255, fg & 255);
+    let mut changed = false;
     for row in 0..g.m.height {
         let py = gy + row as i32;
         if py < cy0 || py >= cy1 {
@@ -80,25 +81,31 @@ fn blend_glyph(fb: &mut [u32], w: usize, clip: [usize; 4], g: &Glyph, ox: usize,
                 continue;
             }
             let dst = &mut fb[py as usize * w + px as usize];
-            *dst = if a == 255 {
+            let out = if a == 255 {
                 fg
             } else {
                 let mix = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
                 (mix(fr, (*dst >> 16) & 255) << 16) | (mix(fgc, (*dst >> 8) & 255) << 8) | mix(fb_, *dst & 255)
             };
+            if *dst != out {
+                *dst = out;
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 /// Blend a straight-alpha RGBA bitmap into the framebuffer at (ox, oy), inside `clip`.
-fn blend_rgba(fb: &mut [u32], w: usize, clip: [usize; 4], bmp: &crate::emoji::Bitmap, ox: usize, oy: usize) {
-    blend_image(fb, w, clip, &bmp.rgba, (bmp.side, bmp.side), ox, oy);
+fn blend_rgba(fb: &mut [u32], w: usize, clip: [usize; 4], bmp: &crate::emoji::Bitmap, ox: usize, oy: usize) -> bool {
+    blend_image(fb, w, clip, &bmp.rgba, (bmp.side, bmp.side), ox, oy)
 }
 
 /// Blend straight-alpha RGBA pixels (`size` = width, height) at (ox, oy), only inside `clip`.
-fn blend_image(fb: &mut [u32], w: usize, clip: [usize; 4], rgba: &[u8], size: (usize, usize), ox: usize, oy: usize) {
+fn blend_image(fb: &mut [u32], w: usize, clip: [usize; 4], rgba: &[u8], size: (usize, usize), ox: usize, oy: usize) -> bool {
     let [cx0, cy0, cx1, cy1] = clip;
     let (iw, ih) = size;
+    let mut changed = false;
     for row in cy0.saturating_sub(oy)..ih.min(cy1.saturating_sub(oy)) {
         let py = oy + row;
         for col in cx0.saturating_sub(ox)..iw.min(cx1.saturating_sub(ox)) {
@@ -109,9 +116,14 @@ fn blend_image(fb: &mut [u32], w: usize, clip: [usize; 4], rgba: &[u8], size: (u
             }
             let (a, dst) = (p[3] as u32, &mut fb[py * w + px]);
             let mix = |s: u8, d: u32| (s as u32 * a + d * (255 - a)) / 255;
-            *dst = (mix(p[0], (*dst >> 16) & 255) << 16) | (mix(p[1], (*dst >> 8) & 255) << 8) | mix(p[2], *dst & 255);
+            let out = (mix(p[0], (*dst >> 16) & 255) << 16) | (mix(p[1], (*dst >> 8) & 255) << 8) | mix(p[2], *dst & 255);
+            if *dst != out {
+                *dst = out;
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 /// Blend `a` toward `b`: result = a*pct% + b*(100-pct)%.
@@ -121,6 +133,35 @@ pub(crate) fn mix_color(a: u32, b: u32, pct: u32) -> u32 {
         (x * pct + y * (100 - pct)) / 100
     };
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Copy the pixels of a rectangle into a scratch buffer for before/after damage comparison.
+fn snapshot_rect(fb: &[u32], w: usize, x0: usize, y0: usize, x1: usize, y1: usize, out: &mut Vec<u32>) {
+    out.clear();
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for py in y0..y1 {
+        out.extend_from_slice(&fb[py * w + x0..py * w + x1]);
+    }
+}
+
+fn rect_matches(fb: &[u32], w: usize, x0: usize, y0: usize, x1: usize, y1: usize, old: &[u32]) -> bool {
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let row = x1 - x0;
+    if old.len() != row * (y1 - y0) {
+        return false;
+    }
+    let mut off = 0;
+    for py in y0..y1 {
+        if fb[py * w + x0..py * w + x1] != old[off..off + row] {
+            return false;
+        }
+        off += row;
+    }
+    true
 }
 
 /// Emoji sequences on a line that the emoji font draws as one picture: (first cell, cells, text).
@@ -176,6 +217,16 @@ fn is_symbol(c: char) -> bool {
 /// Maximum shaped runs cached per style; clearing keeps memory bounded for long-lived panes.
 const LIGATURE_CACHE_LIMIT: usize = 256;
 
+/// Inputs of the tab bar as last drawn, so unchanged frames skip re-blending its glyphs.
+struct TabCache {
+    tabs: Vec<String>,
+    active: usize,
+    hover: TabHit,
+    w: usize,
+    bar_h: usize,
+    theme: usize,
+}
+
 /// CPU renderer: keeps a persistent framebuffer and repaints only dirty rows.
 pub struct Renderer {
     pub fonts: Fonts,
@@ -200,6 +251,10 @@ pub struct Renderer {
     shape_text: String,
     /// Shaped ligature runs: style -> (run text -> glyph ids or None), bounded per style.
     ligature_cache: HashMap<u8, HashMap<String, Option<Vec<u16>>>>,
+    tab_cache: Option<TabCache>,
+    /// Marks are suppressed while repainting a region that is compared pixel-for-pixel instead.
+    muted_marks: bool,
+    backup: Vec<u32>,
     #[cfg(test)]
     painted_rows: usize,
 }
@@ -222,6 +277,9 @@ impl Renderer {
             ligature_ids: Vec::new(),
             shape_text: String::new(),
             ligature_cache: HashMap::new(),
+            tab_cache: None,
+            muted_marks: false,
+            backup: Vec::new(),
             #[cfg(test)]
             painted_rows: 0,
         }
@@ -235,6 +293,7 @@ impl Renderer {
     pub fn resize(&mut self, w: usize, h: usize) {
         self.w = w;
         self.h = h;
+        self.tab_cache = None;
         if self.released {
             return;
         }
@@ -246,7 +305,7 @@ impl Renderer {
     /// The window is hidden: free the framebuffer (a Retina window's is tens of MB). Nothing may
     /// be drawn until `restore`, which starts over with a blank one.
     pub fn release(&mut self) {
-        (self.released, self.fb) = (true, Vec::new());
+        (self.released, self.fb, self.tab_cache) = (true, Vec::new(), None);
     }
 
     pub fn restore(&mut self) {
@@ -272,6 +331,7 @@ impl Renderer {
     /// Forget everything drawn so far (layout changed): the next draws repaint from scratch.
     pub fn clear(&mut self) {
         self.fb.fill(def_bg());
+        self.tab_cache = None;
         self.damage = Some((0, self.h));
     }
 
@@ -281,6 +341,9 @@ impl Renderer {
     }
 
     fn mark(&mut self, y0: usize, y1: usize) {
+        if self.muted_marks {
+            return;
+        }
         let (y0, y1) = (y0.min(self.h), y1.min(self.h));
         if y0 < y1 {
             self.damage = Some(self.damage.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
@@ -314,46 +377,88 @@ impl Renderer {
             g.dirty.fill(true);
         }
         g.drawn_scroll = g.scroll;
-        if g.scroll == 0 && !repaint_all && shift > 0 {
-            // Streaming output scrolled the whole screen since the last frame: move the existing
-            // pixels up and let only the changed rows repaint on top.
-            if shift < g.rows {
-                self.shift_pane_up(g, view.rect, shift);
+        let cursor_x = g.cx.min(g.cols.saturating_sub(1));
+        let cursor = if g.cursor_visible && g.scroll == 0 {
+            if view.focused {
+                view.cursor_on.then_some((g.cy, cursor_x, g.cursor_shape, true))
+            } else {
+                // Unfocused panes always show the hollow cursor, regardless of blink/shape.
+                Some((g.cy, cursor_x, g.cursor_shape, false))
             }
-            // Clear the old cursor highlight at the row it moved to.
-            if g.drawn_cursor_row >= shift && g.drawn_cursor_row - shift < g.rows {
-                g.dirty[g.drawn_cursor_row - shift] = true;
+        } else {
+            None
+        };
+        let old_cursor = g.drawn_cursor;
+        if g.scroll == 0 && !repaint_all {
+            if shift > 0 {
+                // Streaming output scrolled the whole screen since the last frame: move the existing
+                // pixels up and let only the changed rows repaint on top.
+                if shift < g.rows {
+                    self.shift_pane_up(g, view.rect, shift);
+                }
+                // Clear the old cursor highlight at the row it moved to.
+                if let Some((row, ..)) = old_cursor
+                    && row >= shift
+                    && row - shift < g.rows
+                {
+                    g.dirty[row - shift] = true;
+                }
+                // Overlays drawn over the grid were shifted with the pixels; repaint their old rows.
+                let ch = self.fonts.cell_h.max(1);
+                if view.find.is_some() {
+                    let bar_h = self.fonts.cell_h + 4 * self.unit();
+                    let r1 = bar_h.div_ceil(ch).min(g.rows);
+                    Self::mark_overlay_rows(g, shift, 0, r1);
+                }
+                if let Some(n) = view.notice {
+                    let (_, by, _, bh) = self.notice_box(n, view.rect);
+                    let top = by.saturating_sub(view.rect.y);
+                    let r0 = top / ch;
+                    let r1 = ((top + bh).div_ceil(ch)).min(g.rows);
+                    Self::mark_overlay_rows(g, shift, r0, r1);
+                }
             }
-            // Overlays drawn over the grid were shifted with the pixels; repaint their old rows.
-            let ch = self.fonts.cell_h.max(1);
-            if view.find.is_some() {
-                let bar_h = self.fonts.cell_h + 4 * self.unit();
-                let r1 = bar_h.div_ceil(ch).min(g.rows);
-                Self::mark_overlay_rows(g, shift, 0, r1);
+            if old_cursor != cursor {
+                if let Some((row, ..)) = old_cursor {
+                    let moved = if shift > 0 { row.checked_sub(shift) } else { Some(row) };
+                    if let Some(r) = moved.filter(|&r| r < g.rows) {
+                        g.dirty[r] = true;
+                    }
+                }
+                if let Some((row, ..)) = cursor
+                    && row < g.rows
+                {
+                    g.dirty[row] = true;
+                }
+            } else if shift > 0
+                && let Some((row, ..)) = cursor
+                && row < g.rows
+            {
+                // The cursor sits on a new row at the bottom after a scroll.
+                g.dirty[row] = true;
             }
-            if let Some(n) = view.notice {
-                let (_, by, _, bh) = self.notice_box(n, view.rect);
-                let top = by.saturating_sub(view.rect.y);
-                let r0 = top / ch;
-                let r1 = ((top + bh).div_ceil(ch)).min(g.rows);
-                Self::mark_overlay_rows(g, shift, r0, r1);
-            }
-        }
-        if g.scroll == 0 {
-            if g.drawn_cursor_row < g.rows {
-                g.dirty[g.drawn_cursor_row] = true;
-            }
-            g.dirty[g.cy] = true;
         }
         let images = !g.graphics.placements.is_empty();
         let mut drawn = vec![false; if images { g.rows } else { 0 }];
+        let (cw_px, ch_px) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (pane_x0, pane_x1) = (view.rect.x.min(self.w), (view.rect.x + g.cols * cw_px).min(self.w));
         for y in 0..g.rows {
             if std::mem::take(&mut g.dirty[y]) {
                 #[cfg(test)]
                 {
                     self.painted_rows += 1;
                 }
+                let y0 = (view.rect.y + y * ch_px).min(self.h);
+                let y1 = (y0 + ch_px).min(self.h);
+                let mut backup = std::mem::take(&mut self.backup);
+                snapshot_rect(&self.fb, self.w, pane_x0, y0, pane_x1, y1, &mut backup);
+                self.muted_marks = true;
                 self.draw_row(g, y, view);
+                self.muted_marks = false;
+                if !rect_matches(&self.fb, self.w, pane_x0, y0, pane_x1, y1, &backup) {
+                    self.mark(y0, y1);
+                }
+                self.backup = backup;
                 if images {
                     drawn[y] = true;
                 }
@@ -374,6 +479,7 @@ impl Renderer {
             self.fill(view.rect.x, view.rect.y, w, 2 * self.unit(), color);
         }
         g.drawn_cursor_row = g.cy;
+        g.drawn_cursor = cursor;
         if let Some(q) = view.find {
             self.draw_find_bar(g, q, view.rect);
         }
@@ -438,15 +544,19 @@ impl Renderer {
                 let clip = [rect.x, band_y, (rect.x + cols * cw).min(self.w), (band_y + ch).min(self.h)];
                 // The image's top may be above the pane (scrolled): offset within the band.
                 let oy = band_y as i64 - r * ch as i64;
-                if oy >= 0 {
-                    blend_image(&mut self.fb, self.w, clip, pixels, p.px, ox, oy as usize);
+                let changed = if oy >= 0 {
+                    blend_image(&mut self.fb, self.w, clip, pixels, p.px, ox, oy as usize)
                 } else {
                     let skip = (-oy) as usize;
                     if skip < p.px.1 {
-                        blend_image(&mut self.fb, self.w, clip, &pixels[skip * p.px.0 * 4..], (p.px.0, p.px.1 - skip), ox, 0);
+                        blend_image(&mut self.fb, self.w, clip, &pixels[skip * p.px.0 * 4..], (p.px.0, p.px.1 - skip), ox, 0)
+                    } else {
+                        false
                     }
+                };
+                if changed {
+                    self.mark(band_y, band_y + ch);
                 }
-                self.mark(band_y, band_y + ch);
             }
         }
     }
@@ -540,8 +650,9 @@ impl Renderer {
                 let side = (2 * cw).min(ch);
                 if let Some(bmp) = self.fonts.emoji.sequence(seq, side) {
                     let (ex, ey) = (ox + x * cw + (2 * cw - side) / 2, oy + (ch - side) / 2);
-                    blend_rgba(&mut self.fb, self.w, self.clip, bmp, ex, ey);
-                    self.mark(ey, ey + side);
+                    if blend_rgba(&mut self.fb, self.w, self.clip, bmp, ex, ey) {
+                        self.mark(ey, ey + side);
+                    }
                     covered = x + span;
                 }
                 seq_idx += 1;
@@ -610,6 +721,26 @@ impl Renderer {
             return;
         }
         let rx = self.w - self.pad + self.pad.saturating_sub(rw) / 2;
+        let (y0, y1) = (self.bar_h.min(self.h), self.h);
+        let x1 = (rx + rw).min(self.w);
+        let mut backup = std::mem::take(&mut self.backup);
+        snapshot_rect(&self.fb, self.w, rx, y0, x1, y1, &mut backup);
+        self.muted_marks = true;
+        self.draw_rail_inner(g);
+        self.muted_marks = false;
+        if !rect_matches(&self.fb, self.w, rx, y0, x1, y1, &backup) {
+            self.mark(y0, y1);
+        }
+        self.backup = backup;
+    }
+
+    fn draw_rail_inner(&mut self, g: &Grid) {
+        let u = self.unit();
+        let rw = 4 * u;
+        if self.w < self.pad + rw {
+            return;
+        }
+        let rx = self.w - self.pad + self.pad.saturating_sub(rw) / 2;
         let (y0, y1) = (self.pad + self.bar_h, self.h.saturating_sub(self.pad));
         if y1 <= y0 {
             return;
@@ -664,6 +795,31 @@ impl Renderer {
     }
 
     fn draw_tabs(&mut self, titles: &[String], active: usize, hover: TabHit) {
+        let theme_id = theme() as *const _ as usize;
+        if let Some(c) = &self.tab_cache
+            && c.active == active
+            && c.hover == hover
+            && c.w == self.w
+            && c.bar_h == self.bar_h
+            && c.theme == theme_id
+            && c.tabs.as_slice() == titles
+        {
+            return;
+        }
+        let y1 = self.bar_h.min(self.h);
+        let mut backup = std::mem::take(&mut self.backup);
+        snapshot_rect(&self.fb, self.w, 0, 0, self.w, y1, &mut backup);
+        self.muted_marks = true;
+        self.draw_tabs_inner(titles, active, hover);
+        self.muted_marks = false;
+        if !rect_matches(&self.fb, self.w, 0, 0, self.w, y1, &backup) {
+            self.mark(0, y1);
+        }
+        self.backup = backup;
+        self.tab_cache = Some(TabCache { tabs: titles.to_vec(), active, hover, w: self.w, bar_h: self.bar_h, theme: theme_id });
+    }
+
+    fn draw_tabs_inner(&mut self, titles: &[String], active: usize, hover: TabHit) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
         let (tw, plus) = self.tab_widths(titles.len());
         self.fill(0, 0, self.w, self.bar_h, theme().bar_bg);
@@ -718,9 +874,18 @@ impl Renderer {
         let (bw, bh) = (label.chars().count() * cw + 8 * u, ch + 4 * u);
         let bx = (rect.x + rect.w / cw * cw).saturating_sub(2 * u + bw).max(rect.x);
         let by = rect.y;
+        let (x0, y0, x1, y1) = (bx.min(self.w), by.min(self.h), (bx + bw).min(self.w), (by + bh).min(self.h));
+        let mut backup = std::mem::take(&mut self.backup);
+        snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
+        self.muted_marks = true;
         self.fill(bx, by, bw, bh, theme().accent);
         self.fill(bx + u, by + u, bw - 2 * u, bh - 2 * u, theme().panel_bg);
         self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
+        self.muted_marks = false;
+        if !rect_matches(&self.fb, self.w, x0, y0, x1, y1, &backup) {
+            self.mark(y0, y1);
+        }
+        self.backup = backup;
     }
 
     /// Draw `ch` as a colour emoji in the two cells at (x, y); false if the emoji font lacks it.
@@ -729,8 +894,9 @@ impl Renderer {
         let side = (2 * cw).min(ch_px);
         let Some(bmp) = self.fonts.emoji.bitmap(ch, side) else { return false };
         let (ex, ey) = (x + (2 * cw - side) / 2, y + (ch_px - side) / 2);
-        blend_rgba(&mut self.fb, self.w, self.clip, bmp, ex, ey);
-        self.mark(ey, ey + side);
+        if blend_rgba(&mut self.fb, self.w, self.clip, bmp, ex, ey) {
+            self.mark(ey, ey + side);
+        }
         true
     }
 
@@ -749,9 +915,18 @@ impl Renderer {
         let u = self.unit();
         let (bx, by, bw, bh) = self.notice_box(text, rect);
         let label: String = text.chars().take((bw - 8 * u) / self.fonts.cell_w).collect();
+        let (x0, y0, x1, y1) = (bx.min(self.w), by.min(self.h), (bx + bw).min(self.w), (by + bh).min(self.h));
+        let mut backup = std::mem::take(&mut self.backup);
+        snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
+        self.muted_marks = true;
         self.fill(bx, by, bw, bh, theme().tab_text);
         self.fill(bx + u, by + u, bw - 2 * u, bh - 2 * u, theme().panel_bg);
         self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
+        self.muted_marks = false;
+        if !rect_matches(&self.fb, self.w, x0, y0, x1, y1, &backup) {
+            self.mark(y0, y1);
+        }
+        self.backup = backup;
     }
 
     /// A right-click menu opened at `at`: its box, and each item's (top, bottom) in pixels.
@@ -779,6 +954,10 @@ impl Renderer {
         let u = self.unit();
         let titles: Vec<&str> = items.iter().map(|i| i.0).collect();
         let (b, rows) = self.menu_layout(&titles, at);
+        let (x0, y0, x1, y1) = (b.x.min(self.w), b.y.min(self.h), (b.x + b.w).min(self.w), (b.y + b.h).min(self.h));
+        let mut backup = std::mem::take(&mut self.backup);
+        snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
+        self.muted_marks = true;
         self.fill(b.x, b.y, b.w, b.h, theme().divider);
         self.fill(b.x + u, b.y + u, b.w - 2 * u, b.h - 2 * u, theme().panel_bg);
         for (i, (&(title, enabled), &(y0, y1))) in items.iter().zip(&rows).enumerate() {
@@ -792,6 +971,11 @@ impl Renderer {
             let color = if enabled { theme().fg } else { theme().tab_text };
             self.text(title, b.x + 6 * u, y0 + (y1 - y0 - self.fonts.cell_h) / 2, color);
         }
+        self.muted_marks = false;
+        if !rect_matches(&self.fb, self.w, x0, y0, x1, y1, &backup) {
+            self.mark(y0, y1);
+        }
+        self.backup = backup;
     }
 
     /// The underline of one cell at (x, y), in its SGR 4:n style and SGR 58 colour.
@@ -900,8 +1084,9 @@ impl Renderer {
         let ascent = self.fonts.ascent;
         let g = self.fonts.glyph(ch, style);
         let (y0, h) = (oy as i32 + ascent - g.m.ymin - g.m.height as i32, g.m.height);
-        blend_glyph(&mut self.fb, self.w, self.clip, g, ox, oy, ascent, fg);
-        self.mark((y0.max(0) as usize).max(self.clip[1]), ((y0 + h as i32).max(0) as usize).min(self.clip[3]));
+        if blend_glyph(&mut self.fb, self.w, self.clip, g, ox, oy, ascent, fg) {
+            self.mark((y0.max(0) as usize).max(self.clip[1]), ((y0 + h as i32).max(0) as usize).min(self.clip[3]));
+        }
     }
 
     /// Draw a glyph chosen by id (from a shaped run) instead of by character.
@@ -909,8 +1094,9 @@ impl Renderer {
         let ascent = self.fonts.ascent;
         let g = self.fonts.glyph_by_id(id, style);
         let (y0, h) = (oy as i32 + ascent - g.m.ymin - g.m.height as i32, g.m.height);
-        blend_glyph(&mut self.fb, self.w, self.clip, g, ox, oy, ascent, fg);
-        self.mark((y0.max(0) as usize).max(self.clip[1]), ((y0 + h as i32).max(0) as usize).min(self.clip[3]));
+        if blend_glyph(&mut self.fb, self.w, self.clip, g, ox, oy, ascent, fg) {
+            self.mark((y0.max(0) as usize).max(self.clip[1]), ((y0 + h as i32).max(0) as usize).min(self.clip[3]));
+        }
     }
 }
 
@@ -1056,6 +1242,60 @@ mod tests {
         g.dirty.fill(true);
         r.draw_pane(&mut g, &view);
         assert_eq!(r.ligature_cache.get(&0).map_or(0, |m| m.len()), entries);
+    }
+
+    #[test]
+    fn identical_redraws_and_chrome_do_not_damage() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(800, 500);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        p.advance(&mut g, b"hello world");
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        r.draw_pane(&mut g, &view);
+        r.take_damage();
+        // Repainting identical cells (forced by the grid) must not report damage.
+        g.dirty.fill(true);
+        r.draw_pane(&mut g, &view);
+        assert_eq!(r.take_damage(), None, "identical glyphs damaged the frame");
+
+        // Cursor blink still repaints its row, then a repeat is a no-op.
+        let off = PaneView { cursor_on: false, ..view };
+        r.draw_pane(&mut g, &off);
+        assert!(r.take_damage().is_some(), "cursor blink must repaint");
+        r.draw_pane(&mut g, &off);
+        assert_eq!(r.take_damage(), None);
+
+        // Tab bar: unchanged chrome is a no-op, hover changes it, repeat hover is a no-op.
+        r.bar_h = r.tab_bar_height();
+        let titles = vec!["one".to_string(), "two".to_string()];
+        r.draw_chrome(&[], None, &titles, 0, TabHit::None);
+        r.take_damage();
+        r.draw_chrome(&[], None, &titles, 0, TabHit::None);
+        assert_eq!(r.take_damage(), None, "static tab bar damaged the frame");
+        r.draw_chrome(&[], None, &titles, 0, TabHit::Close(0));
+        assert!(r.take_damage().is_some(), "tab hover must repaint");
+        r.draw_chrome(&[], None, &titles, 0, TabHit::Close(0));
+        assert_eq!(r.take_damage(), None);
+    }
+
+    #[test]
+    fn static_rail_does_not_damage() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(400, 300);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        for i in 0..(rows * 3) {
+            p.advance(&mut g, format!("line {i}\r\n").as_bytes());
+        }
+        r.draw_chrome(&[], Some(&g), &[], 0, TabHit::None);
+        r.take_damage();
+        r.draw_chrome(&[], Some(&g), &[], 0, TabHit::None);
+        assert_eq!(r.take_damage(), None, "static rail damaged the frame");
     }
 
     #[test]
