@@ -285,15 +285,20 @@ impl Renderer {
 
     /// Draw the dirty rows of one pane's grid into `view.rect`.
     pub fn draw_pane(&mut self, g: &mut Grid, view: &PaneView) {
-        // While scrolled back, dirty tracking is by view row, so repaint everything.
-        if g.scroll != g.drawn_scroll || g.scroll > 0 {
+        // Dirty flags are indexed by live-screen row. Scrolling the view shifts every row, so a
+        // scroll change (or live output while scrolled back) repaints the view; otherwise the
+        // scrolled-back view needs no repaint at all (e.g. for a blinking cursor, which is not
+        // visible while scrolled back).
+        if g.scroll != g.drawn_scroll || (g.scroll > 0 && g.dirty.iter().any(|&d| d)) {
             g.dirty.fill(true);
         }
         g.drawn_scroll = g.scroll;
-        if g.drawn_cursor_row < g.rows {
-            g.dirty[g.drawn_cursor_row] = true;
+        if g.scroll == 0 {
+            if g.drawn_cursor_row < g.rows {
+                g.dirty[g.drawn_cursor_row] = true;
+            }
+            g.dirty[g.cy] = true;
         }
-        g.dirty[g.cy] = true;
         let images = !g.graphics.placements.is_empty();
         let mut drawn = vec![false; if images { g.rows } else { 0 }];
         for y in 0..g.rows {
@@ -833,6 +838,27 @@ mod tests {
     fn a_shorter_notice_leaves_nothing_of_the_longer_one() {
         let long = "0.3.2 · Enter: update on quit · Esc: skip";
         assert!(frame(&[long, "downloading 0.3.2…"]) == frame(&["downloading 0.3.2…"]));
+    }
+
+    #[test]
+    fn scrolled_back_view_does_not_repaint_on_idle_frames() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(400, 200);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        for i in 0..(rows * 3) {
+            p.advance(&mut g, format!("line {i}\r\n").as_bytes());
+        }
+        g.scroll_view(10);
+        g.dirty.fill(true);
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        r.draw_pane(&mut g, &view);
+        assert!(r.take_damage().is_some(), "the scroll change repaints the view");
+        // A cursor blink redraw without any grid change must not touch the history rows.
+        r.draw_pane(&mut g, &view);
+        assert_eq!(r.take_damage(), None, "idle scrolled-back view must not repaint");
     }
 
     #[test]
