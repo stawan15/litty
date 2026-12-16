@@ -24,7 +24,8 @@ pub struct Emoji {
     face: Option<Option<Face<'static>>>,
     shaper: Option<Option<rustybuzz::Face<'static>>>,
     cache: HashMap<(char, usize), Option<Bitmap>>,
-    sequences: HashMap<(String, usize), Option<Bitmap>>,
+    /// By display size, then sequence text: avoids building a String key on cache hits.
+    sequences: HashMap<usize, HashMap<String, Option<Bitmap>>>,
 }
 
 fn font() -> Option<&'static [u8]> {
@@ -43,12 +44,11 @@ impl Emoji {
 
     /// The picture for an emoji sequence, if the font has one glyph for the whole of it.
     pub fn sequence(&mut self, seq: &str, side: usize) -> Option<&Bitmap> {
-        let key = (seq.to_string(), side);
-        if !self.sequences.contains_key(&key) {
+        if !self.sequences.get(&side).is_some_and(|m| m.contains_key(seq)) {
             let bmp = self.load_sequence(seq, side);
-            self.sequences.insert(key.clone(), bmp);
+            self.sequences.entry(side).or_default().insert(seq.to_string(), bmp);
         }
-        self.sequences[&key].as_ref()
+        self.sequences.get(&side).and_then(|m| m.get(seq)).and_then(|b| b.as_ref())
     }
 
     fn load_sequence(&mut self, seq: &str, side: usize) -> Option<Bitmap> {

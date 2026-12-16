@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthChar;
 use crate::font::{Fonts, Glyph};
 use crate::grid::{BOLD, Cell, CursorShape, Grid, ITALIC, Mark, UL_SHIFT, UL_STYLE, UNDERLINE, ansi, def_bg};
@@ -126,17 +127,17 @@ pub(crate) fn mix_color(a: u32, b: u32, pct: u32) -> u32 {
 /// Flags are regional-indicator pairs; other sequences are an emoji followed by skin-tone
 /// modifiers or joined by ZWJ. Cells keep the widths programs count for each part, so the cursor
 /// never drifts: the picture fills the first two cells and the rest of the sequence stays blank.
-fn emoji_sequences(line: &[Cell]) -> Vec<(usize, usize, String)> {
+fn emoji_sequences(line: &[Cell], out: &mut Vec<(usize, usize, String)>) {
+    out.clear();
     let zwj = |c: &Cell| c.comb.contains(&'\u{200d}');
     let ri = |ch: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch);
     let skin = |ch: char| ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch);
     if !line.iter().any(|c| ri(c.ch) || skin(c.ch) || zwj(c)) {
-        return Vec::new();
+        return;
     }
     // The next cell that starts a character (skipping wide characters' spacer halves).
     let next = |x: usize| (x + 1..line.len()).find(|&i| line[i].ch != '\0').unwrap_or(line.len());
     let text = |c: &Cell| std::iter::once(c.ch).chain(c.comb.iter().copied().filter(|&m| m != '\0')).collect::<String>();
-    let mut out = Vec::new();
     let mut x = 0;
     while x < line.len() {
         let c = &line[x];
@@ -165,13 +166,15 @@ fn emoji_sequences(line: &[Cell]) -> Vec<(usize, usize, String)> {
         }
         x = next(last);
     }
-    out
 }
 
 /// Characters that can take part in programming ligatures (`=>`, `!=`, `->`, `<=`, ...).
 fn is_symbol(c: char) -> bool {
     "=<>-!|&:+*/~#_.?%$\\^@;".contains(c)
 }
+
+/// Maximum shaped runs cached per style; clearing keeps memory bounded for long-lived panes.
+const LIGATURE_CACHE_LIMIT: usize = 256;
 
 /// CPU renderer: keeps a persistent framebuffer and repaints only dirty rows.
 pub struct Renderer {
@@ -190,6 +193,13 @@ pub struct Renderer {
     /// Glyphs are only drawn inside this (x0, y0, x1, y1): one that overhangs its cell would leave
     /// pixels behind that no later repaint of the row erases.
     clip: [usize; 4],
+    /// Reused per-row scratch buffers to avoid allocating on every painted row.
+    colors: Vec<(u32, u32)>,
+    sequences: Vec<(usize, usize, String)>,
+    ligature_ids: Vec<Option<u16>>,
+    shape_text: String,
+    /// Shaped ligature runs: style -> (run text -> glyph ids or None), bounded per style.
+    ligature_cache: HashMap<u8, HashMap<String, Option<Vec<u16>>>>,
     #[cfg(test)]
     painted_rows: usize,
 }
@@ -207,6 +217,11 @@ impl Renderer {
             damage: None,
             released: false,
             clip: [0; 4],
+            colors: Vec::new(),
+            sequences: Vec::new(),
+            ligature_ids: Vec::new(),
+            shape_text: String::new(),
+            ligature_cache: HashMap::new(),
             #[cfg(test)]
             painted_rows: 0,
         }
@@ -496,7 +511,9 @@ impl Renderer {
         let line = g.view_row(y, &mut tmp);
 
         // Backgrounds first so wide/overhanging glyphs are not painted over by the next cell.
-        let cols: Vec<(u32, u32)> = line.iter().enumerate().map(|(x, c)| colors(x, c)).collect();
+        let mut cols = std::mem::take(&mut self.colors);
+        cols.clear();
+        cols.extend(line.iter().enumerate().map(|(x, c)| colors(x, c)));
         let mut x = 0;
         while x < cols.len() {
             let bg = cols[x].1;
@@ -504,20 +521,30 @@ impl Renderer {
             self.fill(ox + x * cw, oy, run * cw, ch, bg);
             x += run;
         }
-        let ligatures = if self.fonts.ligatures { self.shape_ligatures(line) } else { Vec::new() };
-        let mut sequences = emoji_sequences(line).into_iter().peekable();
+        let mut ligatures = std::mem::take(&mut self.ligature_ids);
+        if self.fonts.ligatures {
+            self.shape_ligatures(line, &mut ligatures);
+        } else {
+            ligatures.clear();
+        }
+        let mut sequences = std::mem::take(&mut self.sequences);
+        emoji_sequences(line, &mut sequences);
+        let mut seq_idx = 0;
         let mut covered = 0;
         for (x, c) in line.iter().enumerate() {
             let (fg, bg) = cols[x];
             let style = c.attrs & (BOLD | ITALIC);
-            if let Some((_, span, seq)) = sequences.next_if(|s| s.0 == x) {
+            if seq_idx < sequences.len() && sequences[seq_idx].0 == x {
+                let (_, span, seq) = &sequences[seq_idx];
+                let span = *span;
                 let side = (2 * cw).min(ch);
-                if let Some(bmp) = self.fonts.emoji.sequence(&seq, side) {
+                if let Some(bmp) = self.fonts.emoji.sequence(seq, side) {
                     let (ex, ey) = (ox + x * cw + (2 * cw - side) / 2, oy + (ch - side) / 2);
                     blend_rgba(&mut self.fb, self.w, self.clip, bmp, ex, ey);
                     self.mark(ey, ey + side);
                     covered = x + span;
                 }
+                seq_idx += 1;
             }
             if x < covered {
                 // Part of an emoji sequence drawn as one picture.
@@ -568,6 +595,9 @@ impl Renderer {
             }
         }
         self.tmp = tmp;
+        self.colors = cols;
+        self.ligature_ids = ligatures;
+        self.sequences = sequences;
         self.clip = [0, 0, self.w, self.h];
     }
 
@@ -810,8 +840,9 @@ impl Renderer {
 
     /// For each cell, the glyph id chosen by shaping when a run of ASCII text (same style)
     /// contains adjacent symbol characters; other cells are None and use the normal path.
-    fn shape_ligatures(&mut self, line: &[Cell]) -> Vec<Option<u16>> {
-        let mut ids = vec![None; line.len()];
+    fn shape_ligatures(&mut self, line: &[Cell], ids: &mut Vec<Option<u16>>) {
+        ids.clear();
+        ids.resize(line.len(), None);
         let is_ascii = |c: &Cell| (' '..='~').contains(&c.ch) && c.comb[0] == '\0';
         let mut x = 0;
         while x < line.len() {
@@ -823,16 +854,32 @@ impl Renderer {
             let end = (x..line.len()).find(|&i| !is_ascii(&line[i]) || line[i].attrs & (BOLD | ITALIC) != style).unwrap_or(line.len());
             let run = &line[x..end];
             if run.windows(2).any(|w| is_symbol(w[0].ch) && is_symbol(w[1].ch)) {
-                let text: Vec<char> = run.iter().map(|c| c.ch).collect();
-                if let Some(shaped) = self.fonts.shape(&text, style) {
-                    for (i, id) in shaped.into_iter().enumerate() {
-                        ids[x + i] = Some(id);
+                self.shape_text.clear();
+                self.shape_text.extend(run.iter().map(|c| c.ch));
+                let text = &self.shape_text;
+                let cached = self.ligature_cache.get(&style).and_then(|m| m.get(text.as_str()));
+                if let Some(shaped) = cached {
+                    if let Some(shaped) = shaped {
+                        for (i, id) in shaped.iter().enumerate() {
+                            ids[x + i] = Some(*id);
+                        }
                     }
+                } else {
+                    let shaped = self.fonts.shape(text, style);
+                    if let Some(shaped) = &shaped {
+                        for (i, id) in shaped.iter().enumerate() {
+                            ids[x + i] = Some(*id);
+                        }
+                    }
+                    let map = self.ligature_cache.entry(style).or_default();
+                    if map.len() >= LIGATURE_CACHE_LIMIT {
+                        map.clear();
+                    }
+                    map.insert(text.clone(), shaped);
                 }
             }
             x = end;
         }
-        ids
     }
 
     pub(crate) fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
@@ -890,7 +937,8 @@ mod tests {
         let mut vt = vte::Parser::new();
         // Flag, thumbs up + skin tone, family (man ZWJ woman ZWJ girl), then plain text.
         vt.advance(&mut g, "🇹🇭👍🏽👨\u{200d}👩\u{200d}👧x".as_bytes());
-        let seqs = emoji_sequences(g.row(0));
+        let mut seqs = Vec::new();
+        emoji_sequences(g.row(0), &mut seqs);
         let found: Vec<(usize, usize, usize)> = seqs.iter().map(|(x, span, s)| (*x, *span, s.chars().count())).collect();
         assert_eq!(found, [(0, 2, 2), (2, 4, 2), (6, 6, 5)]);
         assert_eq!(g.row(0)[12].ch, 'x', "cells keep the widths programs count");
@@ -986,6 +1034,28 @@ mod tests {
         b.dirty.fill(true);
         r2.draw_pane(&mut b, &view);
         assert!(r.fb == r2.fb, "notice residue after incremental scroll");
+    }
+
+    #[test]
+    fn shaped_ligature_runs_are_cached() {
+        let mut r = Renderer::new(28.0, 20);
+        if !r.fonts.ligatures {
+            return; // Maple Mono not installed
+        }
+        r.resize(400, 200);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        p.advance(&mut g, b"fn main() { a => b }");
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        r.draw_pane(&mut g, &view);
+        let entries: usize = r.ligature_cache.get(&0).map_or(0, |m| m.len());
+        assert_eq!(entries, 1, "the symbol run should be shaped and cached once");
+        // Repainting the same row uses the cache and leaves the same entry.
+        g.dirty.fill(true);
+        r.draw_pane(&mut g, &view);
+        assert_eq!(r.ligature_cache.get(&0).map_or(0, |m| m.len()), entries);
     }
 
     #[test]

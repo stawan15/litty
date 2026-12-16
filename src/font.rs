@@ -345,19 +345,19 @@ impl Fonts {
 
     /// Shape a run of characters with the styled face and return one glyph id per character,
     /// or None if the run can't be shaped 1:1 (missing glyphs, or the font merged clusters).
-    pub fn shape(&mut self, text: &[char], style: u8) -> Option<Vec<u16>> {
+    pub fn shape(&mut self, text: &str, style: u8) -> Option<Vec<u16>> {
         let s = style as usize & 3;
         self.ensure_face(s);
         let face = self.faces[s].as_ref().or(self.faces[0].as_ref())?;
-        if !text.iter().all(|&c| face.has(c)) {
+        if !text.chars().all(|c| face.has(c)) {
             return None;
         }
         let mut buf = rustybuzz::UnicodeBuffer::new();
-        buf.push_str(&text.iter().collect::<String>());
+        buf.push_str(text);
         buf.set_direction(rustybuzz::Direction::LeftToRight);
         let out = rustybuzz::shape(face.shaper.as_ref()?, &[], buf);
         let infos = out.glyph_infos();
-        (infos.len() == text.len()).then(|| infos.iter().map(|i| i.glyph_id as u16).collect())
+        (infos.len() == text.chars().count()).then(|| infos.iter().map(|i| i.glyph_id as u16).collect())
     }
 
     /// A glyph by id (from `shape`), in the same face `shape` used.
@@ -519,10 +519,10 @@ mod tests {
         if !f.ligatures {
             return; // Maple Mono not installed
         }
-        let chars: Vec<char> = "a => b".chars().collect();
-        let ids = f.shape(&chars, 0).expect("shape");
+        let text = "a => b";
+        let ids = f.shape(text, 0).expect("shape");
         let face = f.faces[0].as_ref().unwrap();
-        let plain: Vec<u16> = chars.iter().map(|&c| face.font.glyph_id(c).0).collect();
+        let plain: Vec<u16> = text.chars().map(|c| face.font.glyph_id(c).0).collect();
         assert_eq!(ids.len(), plain.len());
         // '=' and '>' are replaced by ligature parts; letters and spaces are untouched.
         assert_ne!(ids[2..4], plain[2..4]);
