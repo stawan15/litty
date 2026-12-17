@@ -8,8 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_EVERY: u64 = 3600;
-/// Public half of the key that signs releases (`examples/sign.rs`).
-const PUBLIC_KEY: [u8; 32] = [0x0b, 0xeb, 0xc3, 0x2a, 0xd0, 0xf1, 0x99, 0x1d, 0xe2, 0x03, 0x39, 0xd5, 0xf2, 0xc6, 0x9e, 0xf2, 0x8b, 0x27, 0xd0, 0xb1, 0x0c, 0x19, 0x4d, 0x16, 0xc7, 0xed, 0x3b, 0xf6, 0x75, 0x97, 0xef, 0xd0];
+/// Public halves of the keys that sign releases (`examples/sign.rs`): the current key and the
+/// previous key, so updates signed before a key rotation still verify.
+const PUBLIC_KEYS: [[u8; 32]; 2] = [[0x0b, 0xeb, 0xc3, 0x2a, 0xd0, 0xf1, 0x99, 0x1d, 0xe2, 0x03, 0x39, 0xd5, 0xf2, 0xc6, 0x9e, 0xf2, 0x8b, 0x27, 0xd0, 0xb1, 0x0c, 0x19, 0x4d, 0x16, 0xc7, 0xed, 0x3b, 0xf6, 0x75, 0x97, 0xef, 0xd0], [0x56, 0x66, 0x97, 0xd5, 0x5c, 0xa8, 0x11, 0x4c, 0x5d, 0x3f, 0x69, 0x4f, 0x47, 0xb8, 0x11, 0x38, 0xa9, 0xb2, 0x11, 0xf7, 0x36, 0x5b, 0xa5, 0x64, 0x96, 0xf2, 0x3d, 0xa0, 0xcd, 0x1d, 0x93, 0xb7]];
 
 /// What the background threads report to the app.
 pub enum Event {
@@ -190,12 +191,17 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     if ok { Ok(()) } else { Err(format!("download failed: {url}")) }
 }
 
-/// Check `file` against `file.sig` (raw ed25519 signature) with the built-in public key.
+/// Check `file` against `file.sig` (raw ed25519 signature) with the built-in public keys.
 pub fn verify(file: &Path, sig: &Path) -> Result<(), String> {
     let data = std::fs::read(file).map_err(|e| e.to_string())?;
     let sig = std::fs::read(sig).map_err(|e| e.to_string())?;
     let sig = ed25519_compact::Signature::from_slice(&sig).map_err(|_| "bad signature file".to_string())?;
-    ed25519_compact::PublicKey::new(PUBLIC_KEY).verify(data, &sig).map_err(|_| "signature check failed".to_string())
+    for key in PUBLIC_KEYS {
+        if ed25519_compact::PublicKey::new(key).verify(&data, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("signature check failed".to_string())
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
