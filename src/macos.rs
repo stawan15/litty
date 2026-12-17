@@ -14,103 +14,37 @@ fn ns_window(w: &Window) -> Option<Retained<AnyObject>> {
     unsafe { msg_send![view, window] }
 }
 
-/// (group, position) of a window among the system's native tabs: windows in one tab group share
-/// `group`, and `position` is the tab's place in its bar.
-pub fn tab_position(w: &Window) -> (usize, usize) {
-    let Some(win) = ns_window(w) else { return (0, 0) };
-    let me = Retained::as_ptr(&win) as usize;
-    // SAFETY: plain NSWindow / NSArray messages on the main thread.
+/// Style the native window so litty's custom tab bar sits in a transparent, separator-free
+/// titlebar with the rest of the window matching the terminal background.
+pub fn style_window(w: &Window, background: u32, opaque: bool) {
+    let Some(win) = ns_window(w) else { return };
+    // SAFETY: AppKit calls on the main thread with valid receivers.
     unsafe {
-        let tabs: Option<Retained<AnyObject>> = msg_send![&*win, tabbedWindows];
-        let Some(tabs) = tabs else { return (me, 0) };
-        let n: usize = msg_send![&*tabs, count];
-        let at = |i: usize| -> usize {
-            let o: *mut AnyObject = msg_send![&*tabs, objectAtIndex: i];
-            o as usize
-        };
-        ((0..n).map(at).min().unwrap_or(me), (0..n).position(|i| at(i) == me).unwrap_or(0))
+        let _: () = msg_send![&*win, setTitlebarAppearsTransparent: Bool::YES];
+        // NSTitlebarSeparatorStyleNone (0).
+        let _: () = msg_send![&*win, setTitlebarSeparatorStyle: 0isize];
+        let bg = ns_color(background, if opaque { 1.0 } else { 0.0 });
+        let _: () = msg_send![&*win, setBackgroundColor: &*bg];
     }
 }
 
-/// Add `new` as a tab of the window `existing` belongs to, and show it.
-pub fn add_tab(existing: &Window, new: &Window) {
-    let (Some(a), Some(b)) = (ns_window(existing), ns_window(new)) else { return };
-    // SAFETY: plain NSWindow messages; 1 is NSWindowTabbingModePreferred / NSWindowAbove.
-    unsafe {
-        let _: () = msg_send![&*a, setTabbingMode: 1isize];
-        let _: () = msg_send![&*b, setTabbingMode: 1isize];
-        let _: () = msg_send![&*a, addTabbedWindow: &*b, ordered: 1isize];
-        let _: () = msg_send![&*b, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+/// Horizontal pixels at the left of a decorated window occupied by the native traffic-light
+/// buttons, so the custom tab bar leaves room for them.
+pub fn titlebar_inset(w: &Window, scale: f32) -> usize {
+    let Some(win) = ns_window(w) else { return 0 };
+    // SAFETY: plain NSWindow message on the main thread.
+    let style: usize = unsafe { msg_send![&*win, styleMask] };
+    // NSWindowStyleMaskTitled (1): undecorated windows (quick terminal) have no traffic lights.
+    if style & 1 == 0 {
+        return 0;
     }
-}
-
-/// Visual state for a native window tab, and the window chrome around it.
-#[derive(Clone, PartialEq)]
-pub struct TabChrome {
-    pub title: String,
-    pub tooltip: String,
-    /// Colour of the monospaced tab title (theme accent or a status colour).
-    pub text_color: u32,
-    /// Small status dot on the tab: running / failed / recording; None when idle.
-    pub dot: Option<u32>,
-    /// Terminal background, so the titlebar/tab area blends with the theme.
-    pub background: u32,
-    /// False while the window is see-through (`background-opacity < 1`).
-    pub opaque: bool,
+    (78.0 * scale as f64).round() as usize
 }
 
 fn ns_color(rgb: u32, alpha: f64) -> Retained<AnyObject> {
     let (r, g, b) = (((rgb >> 16) & 255) as f64 / 255.0, ((rgb >> 8) & 255) as f64 / 255.0, (rgb & 255) as f64 / 255.0);
     // SAFETY: AppKit colour constructor on the main thread.
     unsafe { msg_send![class!(NSColor), colorWithSRGBRed: r, green: g, blue: b, alpha: alpha] }
-}
-
-/// Style a native window tab while keeping AppKit's tab bar and behaviours: themed titlebar/
-/// background, no separator, monospaced coloured tab title, optional status dot and tooltip.
-pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
-    let Some(win) = ns_window(w) else { return };
-    // SAFETY: AppKit calls on the main thread with valid receivers; all objects are retained locally.
-    unsafe {
-        let _: () = msg_send![&*win, setTitlebarAppearsTransparent: Bool::YES];
-        // NSTitlebarSeparatorStyleNone (0).
-        let _: () = msg_send![&*win, setTitlebarSeparatorStyle: 0isize];
-        let bg = ns_color(chrome.background, if chrome.opaque { 1.0 } else { 0.0 });
-        let _: () = msg_send![&*win, setBackgroundColor: &*bg];
-        let Some(tab): Option<Retained<AnyObject>> = msg_send![&*win, tab] else { return };
-        let title = NSString::from_str(&chrome.title);
-        let _: () = msg_send![&*tab, setTitle: &*title];
-        let font: Retained<AnyObject> = msg_send![class!(NSFont), monospacedSystemFontOfSize: 12.0f64, weight: 0.0f64];
-        let color = ns_color(chrome.text_color, 1.0);
-        let attrs: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
-        let font_key = NSString::from_str("NSFont");
-        let color_key = NSString::from_str("NSColor");
-        let _: () = msg_send![&*attrs, setObject: &*font, forKey: &*font_key];
-        let _: () = msg_send![&*attrs, setObject: &*color, forKey: &*color_key];
-        let attr: Retained<AnyObject> = msg_send![msg_send![class!(NSAttributedString), alloc], initWithString: &*title, attributes: &*attrs];
-        let _: () = msg_send![&*tab, setAttributedTitle: &*attr];
-        let tip = NSString::from_str(&chrome.tooltip);
-        let _: () = msg_send![&*tab, setToolTip: &*tip];
-        if let Some(rgb) = chrome.dot {
-            let view: Retained<AnyObject> = msg_send![class!(NSView), new];
-            let _: () = msg_send![&*view, setWantsLayer: true];
-            let layer: Option<Retained<AnyObject>> = msg_send![&*view, layer];
-            if let Some(layer) = layer {
-                let dot_color = ns_color(rgb, 1.0);
-                let cg: *mut core::ffi::c_void = msg_send![&*dot_color, CGColor];
-                let _: () = msg_send![&*layer, setBackgroundColor: cg];
-                let _: () = msg_send![&*layer, setCornerRadius: 3.5f64];
-            }
-            let width: Retained<AnyObject> = msg_send![&*view, widthAnchor];
-            let wc: Retained<AnyObject> = msg_send![&*width, constraintEqualToConstant: 7.0f64];
-            let _: () = msg_send![&*wc, setActive: true];
-            let height: Retained<AnyObject> = msg_send![&*view, heightAnchor];
-            let hc: Retained<AnyObject> = msg_send![&*height, constraintEqualToConstant: 7.0f64];
-            let _: () = msg_send![&*hc, setActive: true];
-            let _: () = msg_send![&*tab, setAccessoryView: &*view];
-        } else {
-            let _: () = msg_send![&*tab, setAccessoryView: std::ptr::null::<AnyObject>()];
-        }
-    }
 }
 
 // Menu-bar hamster: sits still while idle (no timer, no CPU), runs in its wheel while a command
