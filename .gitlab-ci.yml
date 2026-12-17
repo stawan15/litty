@@ -72,20 +72,7 @@ macos:
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
         . "$HOME/.cargo/env"
       fi
-      # Optional Developer ID signing: set MACOS_CERT_P12 (base64 .p12) and MACOS_CERT_PASSWORD.
-      if [ -n "${MACOS_CERT_P12:-}" ]; then
-        echo "$MACOS_CERT_P12" | base64 -D > cert.p12
-        security create-keychain -p ci build.keychain
-        security default-keychain -s build.keychain
-        security unlock-keychain -p ci build.keychain
-        security import cert.p12 -k build.keychain -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
-        security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain >/dev/null
-        rm cert.p12
-        SIGN_ID=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -1)
-        export SIGN_ID
-      else
-        echo "MACOS_CERT_P12 not set: building an ad-hoc signed (not notarized) macOS app"
-      fi
+      echo "Building ad-hoc signed (not notarized) macOS app (no paid Apple Developer certificate required)"
   script:
     - cargo test --release
     - packaging/build-app.sh

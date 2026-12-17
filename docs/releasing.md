@@ -32,21 +32,20 @@ protected variables are available to release tag pipelines only. If a tag is not
 variables are not injected and the related step is silently skipped.
 
 The pipeline logs a clear message when an optional secret is missing instead of failing the release.
+macOS artifacts are always ad-hoc signed; Developer ID signing/notarization (which needs a paid Apple
+Developer Program membership) is intentionally not part of the GitLab pipeline.
 
 | Variable | Purpose |
 | --- | --- |
 | `MACOS_RUNNER_TAG` | Enables the macOS job. Set to `saas-macos-medium-m1` if the project has GitLab-hosted macOS runners (Premium/Ultimate/open-source), or to a self-hosted Mac runner tag (for example `macos-local`). When unset, the pipeline publishes Linux artifacts only. |
 | `LITTY_SIGNING_KEY` | Ed25519 seed hex; writes `.sig` files for the self-updater. Must match `PUBLIC_KEY` in `src/update.rs` (the same seed as the GitHub `UPDATE_SIGNING_KEY` secret). Generate a new pair with `cargo run --release --example sign -- keygen`, but rotating the key requires updating `PUBLIC_KEY` and shipping that version before old clients can verify the new `.sig` files. |
-| `MACOS_CERT_P12` | Base64-encoded Developer ID `.p12` to sign/notarize the macOS app |
-| `MACOS_CERT_PASSWORD` | Password for `MACOS_CERT_P12` |
-| `NOTARY_APPLE_ID` / `NOTARY_TEAM_ID` / `NOTARY_PASSWORD` | Apple notarization credentials |
 | `WEBSITE_DEPLOY_HOOK` | POSTed after a release to refresh the website |
 | `TAP_TOKEN` | GitHub token with `repo` scope to update `stawan15/homebrew-tap` |
 | `CARGO_REGISTRY_TOKEN` | Token to run `cargo publish` |
 
 Without these variables the pipeline still builds and publishes artifacts and unsigned checksums;
 signing and the optional steps are skipped. If `MACOS_RUNNER_TAG` is set, the macOS app is built and
-ad-hoc signed unless `MACOS_CERT_P12`/notary credentials are configured.
+ad-hoc signed (no paid Apple Developer certificate or notarization required).
 
 ### Recommended variable setup
 
@@ -55,8 +54,6 @@ Set these as **Protected + Masked** under **Settings → CI/CD → Variables**:
 | Variable | Needed for | Notes |
 | --- | --- | --- |
 | `LITTY_SIGNING_KEY` | `.sig` files for the self-updater | Reuse the seed matching `PUBLIC_KEY` in `src/update.rs`; do not rotate casually |
-| `MACOS_CERT_P12` + `MACOS_CERT_PASSWORD` | Developer ID codesigning | Base64 of a `.p12` containing a Developer ID Application identity |
-| `NOTARY_APPLE_ID` + `NOTARY_TEAM_ID` + `NOTARY_PASSWORD` | macOS notarization | Optional even with a Developer ID cert |
 | `TAP_TOKEN` | Homebrew tap update | GitHub token with `repo` scope |
 | `CARGO_REGISTRY_TOKEN` | crates.io publish | crates.io API token |
 | `WEBSITE_DEPLOY_HOOK` | Website refresh | Optional deploy hook URL |
