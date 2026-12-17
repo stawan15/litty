@@ -26,7 +26,7 @@ use nix::libc;
 use nix::pty::Winsize;
 use present::Presenter;
 use pty::{Term, spawn_reader, spawn_shell};
-use render::{PaneView, Rect, Renderer, TabHit};
+use render::{PaneView, Rect, Renderer, TabBadge, TabHit};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -186,6 +186,8 @@ struct Tab {
     active: usize,
     /// Cached title of the active pane (empty titles shown as "shell"), updated on pane wakes.
     title: String,
+    /// Cached tab status marker for the custom tab bar.
+    badge: TabBadge,
     zoom: bool,
     layout: Vec<(usize, Rect)>,
     dividers: Vec<Divider>,
@@ -203,6 +205,26 @@ fn tab_state(tab: &Tab, group: usize) -> session::TabState {
     tab.root.leaves(&mut leaves);
     let active = leaves.iter().position(|&id| id == tab.active).unwrap_or(0);
     session::TabState { group, active, layout: layout(&tab.root, tab) }
+}
+
+/// Status dot for a tab: recording wins over running, which wins over a failed last command.
+fn tab_badge(tab: &Tab) -> TabBadge {
+    let (mut running, mut failed, mut recording) = (false, false, false);
+    for pane in &tab.panes {
+        let t = pane.term.lock().unwrap();
+        running |= t.grid.running_since().is_some();
+        failed |= t.grid.last_command_failed();
+        recording |= t.recorder.is_some();
+    }
+    if recording {
+        TabBadge::Recording
+    } else if running {
+        TabBadge::Running
+    } else if failed {
+        TabBadge::Failed
+    } else {
+        TabBadge::Idle
+    }
 }
 
 /// A dropped file's path as typed into a shell: characters the shell treats specially are
@@ -311,8 +333,6 @@ fn install_update(ui: &RefCell<UpdateUi>, proxy: &EventLoopProxy<Ev>) {
 
 /// A request a window makes of the app, which owns window creation.
 enum Want {
-    /// A new native tab next to this window (macOS), opened in this directory.
-    Tab(Option<String>),
     /// A new independent window.
     Window(Option<String>),
     /// Quit litty, keeping the session for the next launch (Ctrl+Shift+Q on Linux).
@@ -321,7 +341,7 @@ enum Want {
     Reopen,
 }
 
-/// One window: on macOS exactly one tab (native tabs are separate windows), elsewhere it draws its own tab bar.
+/// One window; all platforms draw their own tab bar (macOS keeps native traffic lights).
 struct Win {
     tabs: Vec<Tab>,
     active: usize,
@@ -361,9 +381,6 @@ struct Win {
     icon: CursorIcon,
     /// What the pointer is over in the tab bar, for hover feedback.
     tab_hover: TabHit,
-    /// Last native macOS tab chrome applied, so AppKit is only touched when it changes.
-    #[cfg(target_os = "macos")]
-    chrome: Option<macos::TabChrome>,
     /// Find bar query while the bar is open.
     find: Option<String>,
     /// A short message in the corner ("saved ~/Desktop/…cast") and when it goes away.
@@ -467,7 +484,11 @@ impl Win {
     /// when the window, font, tab count or split layout changes.
     fn relayout(&mut self) {
         let Some(r) = &mut self.renderer else { return };
-        r.bar_h = if self.tabs.len() > 1 { r.tab_bar_height() } else { 0 };
+        r.bar_h = if cfg!(target_os = "macos") || self.tabs.len() > 1 { r.tab_bar_height() } else { 0 };
+        #[cfg(target_os = "macos")]
+        {
+            r.bar_inset = self.window.as_ref().map_or(0, |w| macos::titlebar_inset(w, self.scale));
+        }
         let area = r.area();
         let cell = (r.fonts.cell_w, r.fonts.cell_h);
         let gap = 6 * r.unit();
@@ -522,9 +543,11 @@ impl Win {
         if self.occluded {
             return;
         }
-        // Titles for the tab bar come from per-tab caches kept up to date by pane wakes, so
-        // inactive tabs never need their grids locked while the active tab is drawing.
-        let titles: Vec<String> = if self.tabs.len() > 1 { self.tabs.iter().map(|t| t.title.clone()).collect() } else { Vec::new() };
+        // Titles/badges for the tab bar come from per-tab caches kept up to date by pane wakes,
+        // so inactive tabs never need their grids locked while the active tab is drawing.
+        let show_tabs = cfg!(target_os = "macos") || self.tabs.len() > 1;
+        let titles: Vec<String> = if show_tabs { self.tabs.iter().map(|t| t.title.clone()).collect() } else { Vec::new() };
+        let badges: Vec<TabBadge> = if show_tabs { self.tabs.iter().map(|t| t.badge).collect() } else { Vec::new() };
         let paste = self.pending_paste.as_ref().map(|p| format!("paste {} line{}? Enter: paste · Esc: cancel", p.1, if p.1 == 1 { "" } else { "s" }));
         let notice = paste.or_else(|| self.flash.as_ref().map(|f| f.0.clone())).or_else(|| self.update_notice());
         let rec = format!("● rec · {} to stop", if cfg!(target_os = "macos") { "⌘⇧R" } else { "Ctrl+Shift+R" });
@@ -545,8 +568,8 @@ impl Win {
         let dividers: Vec<Rect> = tab.dividers.iter().map(|d| d.rect).collect();
         let single = (tab.layout.len() == 1).then(|| tab.panes.iter().find(|p| p.id == tab.active)).flatten();
         match single {
-            Some(pane) => r.draw_chrome(&dividers, Some(&pane.term.lock().unwrap().grid), &titles, self.active, self.tab_hover),
-            None => r.draw_chrome(&dividers, None, &titles, self.active, self.tab_hover),
+            Some(pane) => r.draw_chrome(&dividers, Some(&pane.term.lock().unwrap().grid), &titles, &badges, self.active, self.tab_hover),
+            None => r.draw_chrome(&dividers, None, &titles, &badges, self.active, self.tab_hover),
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(m) = &self.menu {
@@ -596,7 +619,7 @@ impl Win {
     fn new_tab(&mut self, command: &[String], cwd: Option<String>) {
         let Some(pane) = self.spawn_pane(command, cwd.as_deref()) else { return };
         let id = pane.id;
-        self.tabs.push(Tab { panes: vec![pane], root: Node::Leaf(id), active: id, title: "shell".to_string(), zoom: false, layout: Vec::new(), dividers: Vec::new() });
+        self.tabs.push(Tab { panes: vec![pane], root: Node::Leaf(id), active: id, title: "shell".to_string(), badge: TabBadge::Idle, zoom: false, layout: Vec::new(), dividers: Vec::new() });
         self.relayout();
         self.activate(self.tabs.len() - 1);
     }
@@ -608,11 +631,7 @@ impl Win {
 
     fn open_tab(&mut self) {
         let cwd = self.current_dir();
-        if cfg!(target_os = "macos") {
-            self.want = Some(Want::Tab(cwd));
-        } else {
-            self.new_tab(&[], cwd);
-        }
+        self.new_tab(&[], cwd);
     }
 
     /// Split the focused pane: `vertical` puts the new pane to its right, otherwise below.
@@ -1126,11 +1145,12 @@ impl Win {
         if let Some(w) = &self.window {
             w.set_theme(Some(if config::get().light { winit::window::Theme::Light } else { winit::window::Theme::Dark }));
             #[cfg(target_os = "macos")]
-            macos::set_background(w, config::get().opacity, config::get().blur);
+            {
+                macos::set_background(w, config::get().opacity, config::get().blur);
+                macos::style_window(w, crate::theme::theme().bg, config::get().opacity >= 1.0);
+            }
         }
         self.rebuild();
-        #[cfg(target_os = "macos")]
-        self.sync_tab_chrome();
     }
 
     /// Run a named action from a config keybind (names in `config::ACTIONS`).
@@ -1234,8 +1254,7 @@ impl Win {
         t.grid.dirty.fill(true);
         drop(t);
         self.flash = message.map(|m| (m, Instant::now() + Duration::from_secs(4)));
-        #[cfg(target_os = "macos")]
-        self.sync_tab_chrome();
+        self.tabs[self.active].badge = tab_badge(&self.tabs[self.active]);
         self.redraw_soon();
     }
 
@@ -1567,6 +1586,12 @@ impl Win {
                     (0, TabHit::Tab(i)) => self.activate(i),
                     (0 | 1, TabHit::Close(i)) | (1, TabHit::Tab(i)) => self.close_tab_at(i),
                     (0, TabHit::New) => self.open_tab(),
+                    (0, TabHit::None) => {
+                        #[cfg(target_os = "macos")]
+                        if let Some(w) = &self.window {
+                            let _ = w.drag_window();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1799,26 +1824,22 @@ impl Win {
 }
 
 impl Win {
-    /// Create a window with one tab running `command` (or a login shell). With `join` (macOS) the
-    /// window becomes a native tab of that window.
-    fn create(el: &ActiveEventLoop, proxy: EventLoopProxy<Ev>, ui: Rc<RefCell<UpdateUi>>, command: &[String], cwd: Option<String>, join: Option<&Window>) -> Win {
+    /// Create a window with one tab running `command` (or a login shell).
+    fn create(el: &ActiveEventLoop, proxy: EventLoopProxy<Ev>, ui: Rc<RefCell<UpdateUi>>, command: &[String], cwd: Option<String>) -> Win {
         let (w, h, saved_pt) = load_state().unwrap_or((900.0, 560.0, DEFAULT_PT));
         let pt = config::get().font_size.unwrap_or(saved_pt);
         // The title bar follows the chosen theme instead of the system appearance.
         let chrome = if config::get().light { winit::window::Theme::Light } else { winit::window::Theme::Dark };
         let attrs = Window::default_attributes().with_title("litty").with_inner_size(LogicalSize::new(w, h)).with_theme(Some(chrome));
         #[cfg(target_os = "macos")]
-        let attrs = attrs.with_tabbing_identifier("litty").with_visible(join.is_none());
+        let attrs = attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
         let window = Arc::new(el.create_window(attrs).unwrap());
         #[cfg(target_os = "macos")]
-        if let Some(existing) = join {
-            macos::add_tab(existing, &window);
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = join;
-        #[cfg(target_os = "macos")]
-        if config::get().opacity < 1.0 {
-            macos::set_background(&window, config::get().opacity, config::get().blur);
+        {
+            macos::style_window(&window, crate::theme::theme().bg, config::get().opacity >= 1.0);
+            if config::get().opacity < 1.0 {
+                macos::set_background(&window, config::get().opacity, config::get().blur);
+            }
         }
         window.set_ime_allowed(true);
         let seen_generation = ui.borrow().generation;
@@ -1855,8 +1876,6 @@ impl Win {
             divider_drag: None,
             icon: CursorIcon::Default,
             tab_hover: TabHit::None,
-            #[cfg(target_os = "macos")]
-            chrome: None,
             find: None,
             flash: None,
             pending_paste: None,
@@ -1868,8 +1887,6 @@ impl Win {
         };
         win.rebuild();
         win.new_tab(command, cwd);
-        #[cfg(target_os = "macos")]
-        win.sync_tab_chrome();
         win
     }
 
@@ -1896,7 +1913,7 @@ impl Win {
             let title = if raw_tab_title.is_empty() { "shell".to_string() } else { raw_tab_title };
             if self.tabs[ti].title != title {
                 self.tabs[ti].title = title;
-                redraw |= self.tabs.len() > 1;
+                redraw |= self.tabs.len() > 1 || cfg!(target_os = "macos");
             }
             if ti == self.active
                 && let Some(title) = raw_title
@@ -1905,8 +1922,11 @@ impl Win {
                 w.set_title(&title);
             }
         }
-        #[cfg(target_os = "macos")]
-        self.sync_tab_chrome();
+        let badge = tab_badge(&self.tabs[ti]);
+        if self.tabs[ti].badge != badge {
+            self.tabs[ti].badge = badge;
+            redraw = true;
+        }
         if redraw && !self.occluded {
             self.redraw_soon();
         }
@@ -1921,53 +1941,6 @@ impl Win {
         if let Some(tab) = self.tabs.get_mut(ti) {
             tab.title = title;
         }
-        #[cfg(target_os = "macos")]
-        self.sync_tab_chrome();
-    }
-
-    /// Gather the native macOS tab chrome state from the active tab (title, cwd, command status).
-    #[cfg(target_os = "macos")]
-    fn current_tab_chrome(&self) -> macos::TabChrome {
-        let th = crate::theme::theme();
-        let tab = self.tab();
-        let (mut running, mut failed, mut recording, mut cwd) = (false, false, false, None);
-        for pane in &tab.panes {
-            let t = pane.term.lock().unwrap();
-            running |= t.grid.running_since().is_some();
-            failed |= t.grid.last_command_failed();
-            recording |= t.recorder.is_some();
-            if pane.id == tab.active {
-                cwd = t.grid.cwd.clone();
-            }
-        }
-        let (dot, text_color) = if recording {
-            (Some(th.match_tick), th.match_tick)
-        } else if running {
-            (Some(th.accent), th.accent)
-        } else if failed {
-            (Some(th.fail_text), th.fail_text)
-        } else {
-            (None, th.accent)
-        };
-        let title = if tab.title.is_empty() { "shell".to_string() } else { tab.title.clone() };
-        let tooltip = match &cwd {
-            Some(d) if !d.is_empty() => format!("{title}\n{d}"),
-            _ => title.clone(),
-        };
-        macos::TabChrome { title, tooltip, text_color, dot, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
-    }
-
-    /// Apply native macOS window-tab styling when any of its inputs changed.
-    #[cfg(target_os = "macos")]
-    fn sync_tab_chrome(&mut self) {
-        let chrome = self.current_tab_chrome();
-        if self.chrome.as_ref() == Some(&chrome) {
-            return;
-        }
-        if let Some(w) = &self.window {
-            macos::apply_tab_chrome(w, &chrome);
-        }
-        self.chrome = Some(chrome);
     }
 
     /// A program in the visible tab is inside a synchronized update: hold the frame, but not for long.
@@ -2138,10 +2111,9 @@ struct App {
 }
 
 impl App {
-    /// Open a window (the first one, a new window, or with `join` a native tab of that window).
-    fn add_window(&mut self, el: &ActiveEventLoop, command: &[String], cwd: Option<String>, join: Option<WindowId>) {
-        let existing = join.and_then(|id| self.wins.get(&id)).and_then(|w| w.window.clone());
-        let win = Win::create(el, self.proxy.clone(), self.ui.clone(), command, cwd, existing.as_deref());
+    /// Open a new window (the first one or an independent one).
+    fn add_window(&mut self, el: &ActiveEventLoop, command: &[String], cwd: Option<String>) {
+        let win = Win::create(el, self.proxy.clone(), self.ui.clone(), command, cwd);
         if let Some(id) = win.window.as_ref().map(|w| w.id()) {
             self.last_focus = Some(id);
             self.wins.insert(id, win);
@@ -2157,8 +2129,7 @@ impl App {
                 self.close_window(id);
             } else if let Some(want) = self.wins.get_mut(&id).and_then(|w| w.want.take()) {
                 match want {
-                    Want::Tab(cwd) => self.add_window(el, &[], cwd, Some(id)),
-                    Want::Window(cwd) => self.add_window(el, &[], cwd, None),
+                    Want::Window(cwd) => self.add_window(el, &[], cwd),
                     Want::Quit => self.quit(),
                     Want::Reopen => self.reopen_tab(el, id),
                 }
@@ -2312,7 +2283,7 @@ impl App {
             }
             return;
         }
-        self.add_window(el, &[], None, None);
+        self.add_window(el, &[], None);
         let Some(id) = self.last_focus else { return };
         self.quick = Some(id);
         let Some(w) = self.wins.get(&id).and_then(|w| w.window.clone()) else { return };
@@ -2323,26 +2294,19 @@ impl App {
             w.set_outer_position(pos);
             let _ = w.request_inner_size(PhysicalSize::new(size.width, size.height * 2 / 5));
         }
+        if let Some(win) = self.wins.get_mut(&id) {
+            win.relayout();
+        }
         macos::activate(true);
         w.focus_window();
     }
 
     /// Reopen the tab closed last, next to window `id`'s tabs, with its splits and folders.
-    fn reopen_tab(&mut self, el: &ActiveEventLoop, id: WindowId) {
+    fn reopen_tab(&mut self, _el: &ActiveEventLoop, id: WindowId) {
         let Some(tab) = session::reopen() else { return };
         let dir = tab.layout.first_dir().map(String::from);
-        #[cfg(target_os = "macos")]
-        let id = {
-            self.add_window(el, &[], dir, Some(id));
-            let Some(id) = self.last_focus else { return };
-            id
-        };
         let Some(w) = self.wins.get_mut(&id) else { return };
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = el;
-            w.new_tab(&[], dir);
-        }
+        w.new_tab(&[], dir);
         w.restore_tab(&tab);
     }
 
@@ -2375,15 +2339,12 @@ impl App {
         if !config::get().restore || !self.initial_command.is_empty() {
             return;
         }
-        // Order windows (and on macOS the native tabs within a group) as they appear.
+        // Order windows as they appear; each window's tabs stay in one session group.
         let mut wins: Vec<((usize, usize), &Win)> = self
             .wins
             .values()
             .filter(|w| !self.is_quick(w))
             .map(|w| {
-                #[cfg(target_os = "macos")]
-                let place = w.window.as_deref().map_or((0, 0), macos::tab_position);
-                #[cfg(not(target_os = "macos"))]
                 let place = (w.window.as_ref().map_or(0, |w| u64::from(w.id()) as usize), 0);
                 (place, w)
             })
@@ -2409,20 +2370,19 @@ impl App {
         if saved.is_empty() {
             return false;
         }
-        // The window each group became: tabs of a group join it (a native tab on macOS).
+        // The window each session group became: tabs of a group join it in the custom tab bar.
         let mut group_win: Vec<(usize, WindowId)> = Vec::new();
         for tab in &saved {
             let dir = tab.layout.first_dir().map(String::from);
             let joined = group_win.iter().find(|(g, _)| *g == tab.group).map(|(_, id)| *id);
             let id = match joined {
-                #[cfg(not(target_os = "macos"))]
                 Some(id) => {
                     let Some(w) = self.wins.get_mut(&id) else { continue };
                     w.new_tab(&[], dir);
                     id
                 }
-                join => {
-                    self.add_window(el, &[], dir, join);
+                None => {
+                    self.add_window(el, &[], dir);
                     let Some(id) = self.last_focus else { continue };
                     group_win.push((tab.group, id));
                     id
@@ -2464,12 +2424,12 @@ impl ApplicationHandler<Ev> for App {
         if !self.wins.is_empty() {
             return;
         }
-        // Tabs are added explicitly (Cmd+T), never merged by the system behind the user's back.
+        // Tabs are custom-drawn in one window; never merge windows as native tabs.
         #[cfg(target_os = "macos")]
         el.set_allows_automatic_window_tabbing(false);
         let command = self.initial_command.clone();
         if !command.is_empty() || !config::get().restore || !self.restore_session(el) {
-            self.add_window(el, &command, None, None);
+            self.add_window(el, &command, None);
         }
         if command.is_empty() && update::enabled() {
             let proxy = self.proxy.clone();
@@ -2560,7 +2520,7 @@ impl ApplicationHandler<Ev> for App {
                 match action {
                     macos::TrayAction::Check => self.check_update(),
                     macos::TrayAction::Install => install_update(&self.ui, &self.proxy),
-                    macos::TrayAction::NewWindow => self.add_window(el, &[], None, None),
+                    macos::TrayAction::NewWindow => self.add_window(el, &[], None),
                     macos::TrayAction::Focus(pane) => {
                         if let Some(w) = self.wins.values_mut().find(|w| w.owns(pane)) {
                             w.focus_pane(pane);
