@@ -433,7 +433,7 @@ fn fc_found() -> &'static Mutex<Vec<&'static str>> {
 /// already suggested (and so lacks `ch`) is not returned again.
 fn fc_lookup(ch: char) -> Option<&'static str> {
     static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
-    if ch.is_control() || is_private_use(ch) || LEFT.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+    if ch.is_control() || is_private_use(ch) || LEFT.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
         return None;
     }
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}", &format!(":charset={:x}", ch as u32)]).output().ok()?;
