@@ -16,7 +16,7 @@ Pushing a `v*` tag starts a release pipeline.
 
 4. Watch the tag pipeline at **CI/CD → Pipelines**:
    - `verify_tag` fails if the tag does not match `Cargo.toml`.
-   - `macos` builds the universal `.dmg` and both macOS tarballs on `saas-macos-medium-m1`.
+   - `macos` builds the universal `.dmg` and both macOS tarballs on the runner named by `MACOS_RUNNER_TAG`.
    - `linux_x86_64` and `linux_aarch64` build `.tar.gz`, `.deb`, and `.rpm`.
    - `publish` signs (if configured), writes `SHA256SUMS` and package-manager manifests, uploads every
      artifact to the Generic Package Registry, and creates a GitLab Release with asset links.
@@ -26,13 +26,17 @@ Registry** (`packages/generic/litty/<version>/<file>`).
 
 ## Optional CI/CD variables
 
-These map to the secrets used by the GitHub release workflow. Mark secrets as **Masked**; if you
-want them available on tags, either protect the tag pattern `v*` or leave them **Unprotected**.
+These map to the secrets used by the GitHub release workflow. Mark secrets as **Protected** and
+**Masked**. The tag pattern `v*` is protected (**Settings → Repository → Protected tags**), so
+protected variables are available to release tag pipelines only. If a tag is not protected, protected
+variables are not injected and the related step is silently skipped.
+
+The pipeline logs a clear message when an optional secret is missing instead of failing the release.
 
 | Variable | Purpose |
 | --- | --- |
 | `MACOS_RUNNER_TAG` | Enables the macOS job. Set to `saas-macos-medium-m1` if the project has GitLab-hosted macOS runners (Premium/Ultimate/open-source), or to a self-hosted Mac runner tag (for example `macos-local`). When unset, the pipeline publishes Linux artifacts only. |
-| `LITTY_SIGNING_KEY` | Ed25519 seed hex; writes `.sig` files for the self-updater |
+| `LITTY_SIGNING_KEY` | Ed25519 seed hex; writes `.sig` files for the self-updater. Must match `PUBLIC_KEY` in `src/update.rs` (the same seed as the GitHub `UPDATE_SIGNING_KEY` secret). Generate a new pair with `cargo run --release --example sign -- keygen`, but rotating the key requires updating `PUBLIC_KEY` and shipping that version before old clients can verify the new `.sig` files. |
 | `MACOS_CERT_P12` | Base64-encoded Developer ID `.p12` to sign/notarize the macOS app |
 | `MACOS_CERT_PASSWORD` | Password for `MACOS_CERT_P12` |
 | `NOTARY_APPLE_ID` / `NOTARY_TEAM_ID` / `NOTARY_PASSWORD` | Apple notarization credentials |
@@ -40,9 +44,25 @@ want them available on tags, either protect the tag pattern `v*` or leave them *
 | `TAP_TOKEN` | GitHub token with `repo` scope to update `stawan15/homebrew-tap` |
 | `CARGO_REGISTRY_TOKEN` | Token to run `cargo publish` |
 
-Without these variables the pipeline still builds and publishes Linux artifacts and unsigned
-checksums; macOS and the optional steps are skipped. If `MACOS_RUNNER_TAG` is set, the macOS app is
-built and ad-hoc signed unless `MACOS_CERT_P12`/notary credentials are configured.
+Without these variables the pipeline still builds and publishes artifacts and unsigned checksums;
+signing and the optional steps are skipped. If `MACOS_RUNNER_TAG` is set, the macOS app is built and
+ad-hoc signed unless `MACOS_CERT_P12`/notary credentials are configured.
+
+### Recommended variable setup
+
+Set these as **Protected + Masked** under **Settings → CI/CD → Variables**:
+
+| Variable | Needed for | Notes |
+| --- | --- | --- |
+| `LITTY_SIGNING_KEY` | `.sig` files for the self-updater | Reuse the seed matching `PUBLIC_KEY` in `src/update.rs`; do not rotate casually |
+| `MACOS_CERT_P12` + `MACOS_CERT_PASSWORD` | Developer ID codesigning | Base64 of a `.p12` containing a Developer ID Application identity |
+| `NOTARY_APPLE_ID` + `NOTARY_TEAM_ID` + `NOTARY_PASSWORD` | macOS notarization | Optional even with a Developer ID cert |
+| `TAP_TOKEN` | Homebrew tap update | GitHub token with `repo` scope |
+| `CARGO_REGISTRY_TOKEN` | crates.io publish | crates.io API token |
+| `WEBSITE_DEPLOY_HOOK` | Website refresh | Optional deploy hook URL |
+
+`MACOS_RUNNER_TAG=macos-local` is intentionally **not** secret and can stay unprotected; it selects
+the self-hosted Mac runner.
 
 > GitLab.com hosted macOS runners require a Premium/Ultimate plan or the GitLab open-source program.
 > On GitLab Free, either leave `MACOS_RUNNER_TAG` unset for Linux-only releases, or install

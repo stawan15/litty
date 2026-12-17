@@ -83,6 +83,8 @@ macos:
         rm cert.p12
         SIGN_ID=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -1)
         export SIGN_ID
+      else
+        echo "MACOS_CERT_P12 not set: building an ad-hoc signed (not notarized) macOS app"
       fi
   script:
     - cargo test --release
@@ -159,6 +161,8 @@ publish:
       # Optional: sign artifacts for the self-updater when LITTY_SIGNING_KEY is set.
       if [ -n "${LITTY_SIGNING_KEY:-}" ]; then
         cargo run --release --example sign -- artifacts/*.dmg artifacts/*.tar.gz artifacts/*.deb artifacts/*.rpm
+      else
+        echo "LITTY_SIGNING_KEY not set: skipping artifact signing (.sig files)"
       fi
 
       (cd artifacts && sha256sum * > SHA256SUMS)
@@ -219,6 +223,8 @@ publish:
       # Optional integrations (same CI/CD variables as the GitHub workflow secrets).
       if [ -n "${WEBSITE_DEPLOY_HOOK:-}" ]; then
         curl -fsS -X POST "$WEBSITE_DEPLOY_HOOK" -o /dev/null
+      else
+        echo "WEBSITE_DEPLOY_HOOK not set: skipping website refresh"
       fi
       if [ -n "${TAP_TOKEN:-}" ] && [ -f "artifacts/cask.rb" ]; then
         rm -rf tap
@@ -236,4 +242,6 @@ publish:
       fi
       if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
         cargo publish
+      else
+        echo "CARGO_REGISTRY_TOKEN not set: skipping cargo publish"
       fi
