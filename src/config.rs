@@ -248,7 +248,7 @@ pub fn file() -> Option<PathBuf> {
     let p = path()?;
     if !p.exists() {
         std::fs::create_dir_all(p.parent()?).ok()?;
-        std::fs::write(&p, "# litty settings: https://github.com/stawan15/litty#config\n").ok()?;
+        std::fs::write(&p, "# litty settings: https://gitlab.com/sutipojr/litty#configuration-optional\n").ok()?;
     }
     Some(p)
 }

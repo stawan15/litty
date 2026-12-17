@@ -1,6 +1,6 @@
 class Litty < Formula
   desc "Tiny, fast, zero-config terminal emulator"
-  homepage "https://github.com/stawan15/litty"
+  homepage "https://gitlab.com/sutipojr/litty"
   version "@VERSION@"
   license "MIT"
 
@@ -8,10 +8,10 @@ class Litty < Formula
   depends_on :linux
 
   if Hardware::CPU.arm?
-    url "https://github.com/stawan15/litty/releases/download/v#{version}/litty-#{version}-aarch64-unknown-linux-gnu.tar.gz"
+    url "https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/#{version}/litty-#{version}-aarch64-unknown-linux-gnu.tar.gz"
     sha256 "@LINUX_AARCH64_SHA@"
   else
-    url "https://github.com/stawan15/litty/releases/download/v#{version}/litty-#{version}-x86_64-unknown-linux-gnu.tar.gz"
+    url "https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/#{version}/litty-#{version}-x86_64-unknown-linux-gnu.tar.gz"
     sha256 "@LINUX_X86_64_SHA@"
   end
 

@@ -27,7 +27,7 @@
             '';
             meta = {
               description = "Tiny, fast, zero-config terminal emulator";
-              homepage = "https://github.com/stawan15/litty";
+              homepage = "https://gitlab.com/sutipojr/litty";
               license = lib.licenses.mit;
               mainProgram = "litty";
               platforms = systems;

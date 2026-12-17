@@ -1,11 +1,12 @@
 #!/bin/sh
-# Installs the latest litty: curl -fsSL https://raw.githubusercontent.com/stawan15/litty/master/install.sh | sh
+# Installs the latest litty: curl -fsSL https://gitlab.com/sutipojr/litty/-/raw/master/install.sh | sh
 set -eu
-REPO=stawan15/litty
-tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")
+REPO=sutipojr/litty
+PROJECT=sutipojr%2Flitty
+tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://gitlab.com/$REPO/-/releases/permalink/latest")
 tag=${tag##*/}
 ver=${tag#v}
-base="https://github.com/$REPO/releases/download/$tag"
+base="https://gitlab.com/api/v4/projects/$PROJECT/packages/generic/litty/$ver"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
