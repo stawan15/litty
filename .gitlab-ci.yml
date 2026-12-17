@@ -1,5 +1,3 @@
-image: rust:latest
-
 stages:
   - test
   - build
@@ -10,26 +8,19 @@ variables:
 
 test:
   stage: test
+  tags:
+    - macos-local
   before_script:
-    - rustup component add clippy
-    - apt-get update
-    - apt-get install -y --no-install-recommends pkg-config libssl-dev
+    - rustup component add clippy >/dev/null 2>&1 || true
   script:
     - cargo clippy --all-targets
     - cargo build --release
     - cargo test --release
-  cache:
-    key:
-      files:
-        - Cargo.lock
-    paths:
-      - target/
 
 renovate:
   stage: .pre
-  image:
-    name: renovate/renovate:latest
-    entrypoint: [""]
+  tags:
+    - macos-local
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
   variables:
@@ -39,12 +30,20 @@ renovate:
     RENOVATE_REPOSITORIES: $CI_PROJECT_PATH
     RENOVATE_ONBOARDING: "false"
     LOG_LEVEL: info
+  before_script:
+    - |
+      if ! docker info >/dev/null 2>&1; then
+        open -a Docker || true
+        for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 2; done
+      fi
   script:
-    - renovate
+    - docker run --rm --entrypoint "" --env RENOVATE_TOKEN --env RENOVATE_PLATFORM --env RENOVATE_ENDPOINT --env RENOVATE_REPOSITORIES --env RENOVATE_ONBOARDING --env LOG_LEVEL renovate/renovate:latest renovate
 
 # Release jobs below run only on v* tags, like .github/workflows/release.yml.
 verify_tag:
   stage: test
+  tags:
+    - macos-local
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
   script:
@@ -63,7 +62,6 @@ macos:
   stage: build
   tags:
     - $MACOS_RUNNER_TAG
-  image: macos-26-xcode-26
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]/ && $MACOS_RUNNER_TAG'
   before_script:
@@ -84,28 +82,18 @@ macos:
 
 .linux_build:
   stage: build
+  tags:
+    - macos-local
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
   before_script:
     - |
-      apt-get update
-      apt-get install -y --no-install-recommends pkg-config libssl-dev ncurses-bin
-      if ! command -v cargo >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-        . "$HOME/.cargo/env"
+      if ! docker info >/dev/null 2>&1; then
+        open -a Docker || true
+        for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 2; done
       fi
-      cargo install --locked cargo-deb cargo-generate-rpm
   script:
-    - |
-      VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-      cargo build --release
-      mkdir -p out "litty-$VERSION-$TARGET"
-      d="litty-$VERSION-$TARGET"
-      cp target/release/litty README.md LICENSE packaging/litty.desktop packaging/litty.png packaging/litty.terminfo "$d/"
-      tar -czf "out/$d.tar.gz" "$d"
-      tic -x -o target/terminfo packaging/litty.terminfo
-      cargo deb --no-build --output out/
-      cargo generate-rpm --output out/
+    - docker run --rm --platform "$DOCKER_PLATFORM" -v "$CI_PROJECT_DIR":/src -w /src rust:latest bash ci/linux-build.sh "$TARGET"
   artifacts:
     paths:
       - out/*
@@ -113,31 +101,27 @@ macos:
 
 linux_x86_64:
   extends: .linux_build
-  tags:
-    - saas-linux-small-amd64
   variables:
     TARGET: x86_64-unknown-linux-gnu
+    DOCKER_PLATFORM: linux/amd64
 
 linux_aarch64:
   extends: .linux_build
-  tags:
-    - saas-linux-small-arm64
   variables:
     TARGET: aarch64-unknown-linux-gnu
+    DOCKER_PLATFORM: linux/arm64
 
 publish:
   stage: publish
+  tags:
+    - macos-local
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]/'
   variables:
     GIT_DEPTH: "0"
-  before_script:
-    - apt-get update
-    - apt-get install -y --no-install-recommends jq
   script:
     - |
       set -eu
-      shopt -s nullglob
       VERSION="${CI_COMMIT_TAG#v}"
       mkdir -p artifacts
       for f in dist/*.dmg dist/*.tar.gz; do
