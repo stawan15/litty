@@ -678,6 +678,12 @@ impl Grid {
         self.marks.back().filter(|m| m.end.is_none()).and_then(|m| m.started)
     }
 
+    /// Whether the most recently completed command exited non-zero.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn last_command_failed(&self) -> bool {
+        self.marks.iter().rev().find(|m| m.end.is_some()).is_some_and(|m| m.exit != Some(0))
+    }
+
     /// The progress bar is drawn over the top row: repaint it when the bar changes.
     fn set_progress(&mut self, p: Option<(u8, u8)>) {
         if self.progress != p {
@@ -2049,6 +2055,20 @@ mod tests {
         // Empty Enter: prompt without a command is dropped by the next D.
         feed(&mut g, "\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
         assert_eq!(g.marks.len(), 2);
+    }
+
+    #[test]
+    fn tab_status_tracks_last_command_result() {
+        let mut g = Grid::new(30, 6);
+        assert!(!g.last_command_failed());
+        feed(&mut g, "\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07out\r\n");
+        assert!(g.running_since().is_some());
+        assert!(!g.last_command_failed());
+        feed(&mut g, "\x1b]133;D;2\x07\x1b]133;A\x07$ ");
+        assert!(g.running_since().is_none());
+        assert!(g.last_command_failed());
+        feed(&mut g, "true\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert!(!g.last_command_failed());
     }
 
     #[test]

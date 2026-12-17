@@ -3,7 +3,7 @@
 
 use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Bool};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -41,6 +41,75 @@ pub fn add_tab(existing: &Window, new: &Window) {
         let _: () = msg_send![&*b, setTabbingMode: 1isize];
         let _: () = msg_send![&*a, addTabbedWindow: &*b, ordered: 1isize];
         let _: () = msg_send![&*b, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+    }
+}
+
+/// Visual state for a native window tab, and the window chrome around it.
+#[derive(Clone, PartialEq)]
+pub struct TabChrome {
+    pub title: String,
+    pub tooltip: String,
+    /// Colour of the monospaced tab title (theme accent or a status colour).
+    pub text_color: u32,
+    /// Small status dot on the tab: running / failed / recording; None when idle.
+    pub dot: Option<u32>,
+    /// Terminal background, so the titlebar/tab area blends with the theme.
+    pub background: u32,
+    /// False while the window is see-through (`background-opacity < 1`).
+    pub opaque: bool,
+}
+
+fn ns_color(rgb: u32, alpha: f64) -> Retained<AnyObject> {
+    let (r, g, b) = (((rgb >> 16) & 255) as f64 / 255.0, ((rgb >> 8) & 255) as f64 / 255.0, (rgb & 255) as f64 / 255.0);
+    // SAFETY: AppKit colour constructor on the main thread.
+    unsafe { msg_send![class!(NSColor), colorWithSRGBRed: r, green: g, blue: b, alpha: alpha] }
+}
+
+/// Style a native window tab while keeping AppKit's tab bar and behaviours: themed titlebar/
+/// background, no separator, monospaced coloured tab title, optional status dot and tooltip.
+pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
+    let Some(win) = ns_window(w) else { return };
+    // SAFETY: AppKit calls on the main thread with valid receivers; all objects are retained locally.
+    unsafe {
+        let _: () = msg_send![&*win, setTitlebarAppearsTransparent: Bool::YES];
+        // NSTitlebarSeparatorStyleNone (0).
+        let _: () = msg_send![&*win, setTitlebarSeparatorStyle: 0isize];
+        let bg = ns_color(chrome.background, if chrome.opaque { 1.0 } else { 0.0 });
+        let _: () = msg_send![&*win, setBackgroundColor: &*bg];
+        let Some(tab): Option<Retained<AnyObject>> = msg_send![&*win, tab] else { return };
+        let title = NSString::from_str(&chrome.title);
+        let _: () = msg_send![&*tab, setTitle: &*title];
+        let font: Retained<AnyObject> = msg_send![class!(NSFont), monospacedSystemFontOfSize: 12.0f64, weight: 0.0f64];
+        let color = ns_color(chrome.text_color, 1.0);
+        let attrs: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
+        let font_key = NSString::from_str("NSFont");
+        let color_key = NSString::from_str("NSColor");
+        let _: () = msg_send![&*attrs, setObject: &*font, forKey: &*font_key];
+        let _: () = msg_send![&*attrs, setObject: &*color, forKey: &*color_key];
+        let attr: Retained<AnyObject> = msg_send![msg_send![class!(NSAttributedString), alloc], initWithString: &*title, attributes: &*attrs];
+        let _: () = msg_send![&*tab, setAttributedTitle: &*attr];
+        let tip = NSString::from_str(&chrome.tooltip);
+        let _: () = msg_send![&*tab, setToolTip: &*tip];
+        if let Some(rgb) = chrome.dot {
+            let view: Retained<AnyObject> = msg_send![class!(NSView), new];
+            let _: () = msg_send![&*view, setWantsLayer: true];
+            let layer: Option<Retained<AnyObject>> = msg_send![&*view, layer];
+            if let Some(layer) = layer {
+                let dot_color = ns_color(rgb, 1.0);
+                let cg: *mut core::ffi::c_void = msg_send![&*dot_color, CGColor];
+                let _: () = msg_send![&*layer, setBackgroundColor: cg];
+                let _: () = msg_send![&*layer, setCornerRadius: 3.5f64];
+            }
+            let width: Retained<AnyObject> = msg_send![&*view, widthAnchor];
+            let wc: Retained<AnyObject> = msg_send![&*width, constraintEqualToConstant: 7.0f64];
+            let _: () = msg_send![&*wc, setActive: true];
+            let height: Retained<AnyObject> = msg_send![&*view, heightAnchor];
+            let hc: Retained<AnyObject> = msg_send![&*height, constraintEqualToConstant: 7.0f64];
+            let _: () = msg_send![&*hc, setActive: true];
+            let _: () = msg_send![&*tab, setAccessoryView: &*view];
+        } else {
+            let _: () = msg_send![&*tab, setAccessoryView: std::ptr::null::<AnyObject>()];
+        }
     }
 }
 
