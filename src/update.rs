@@ -36,8 +36,28 @@ pub enum State {
     Failed(String),
 }
 
+/// Project page; GitLab is the primary release host. `LITTY_UPDATE_BASE` overrides it for mirrors
+/// (the release permalink and Generic Package Registry API are derived from this URL).
 fn base() -> String {
-    std::env::var("LITTY_UPDATE_BASE").unwrap_or_else(|_| "https://github.com/stawan15/litty".into())
+    std::env::var("LITTY_UPDATE_BASE").unwrap_or_else(|_| "https://gitlab.com/sutipojr/litty".into())
+}
+
+fn latest_url(base: &str) -> String {
+    format!("{}/-/releases/permalink/latest", base.trim_end_matches('/'))
+}
+
+fn release_tag(url: &str) -> Option<String> {
+    let tag = url.trim_end_matches('/').rsplit('/').next()?.trim_start_matches('v');
+    parse_version(tag).map(|_| tag.to_string())
+}
+
+/// Base URL for a release's files in the GitLab Generic Package Registry.
+fn asset_base(base: &str, version: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    let (scheme, rest) = base.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    let project = path.trim_matches('/').replace('/', "%2F");
+    Some(format!("{scheme}://{host}/api/v4/projects/{project}/packages/generic/litty/{version}"))
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -86,18 +106,16 @@ pub fn skip(version: &str) {
     write_state(ts, &latest, version);
 }
 
-/// The newest release tag, from the redirect of `<repo>/releases/latest` (no API, no rate limit).
+/// The newest release tag, from the redirect of GitLab's latest-release permalink.
 fn fetch_latest() -> Option<String> {
     let out = Command::new("curl")
         .args(["-fsSLI", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}"])
-        .arg(format!("{}/releases/latest", base()))
+        .arg(latest_url(&base()))
         .stderr(Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    let url = String::from_utf8(out.stdout).ok()?;
-    let tag = url.trim().rsplit('/').next()?.trim_start_matches('v').to_string();
-    parse_version(&tag).map(|_| tag)
+    release_tag(&String::from_utf8(out.stdout).ok()?)
 }
 
 /// Report a newer release, asking the network at most once an hour. `force` (the user asked) always
@@ -110,7 +128,7 @@ pub fn check(force: bool, report: impl FnOnce(Event)) {
                 latest = tag;
                 write_state(now(), &latest, &skipped);
             }
-            None if force => return report(Event::Failed("can't reach GitHub".into())),
+            None if force => return report(Event::Failed("can't reach GitLab".into())),
             None => return,
         }
     }
@@ -169,7 +187,7 @@ pub fn managed_by() -> Option<String> {
             return Some("brew upgrade --cask litty".into());
         }
         let app = app_bundle()?;
-        return (!writable_dir(app.parent()?)).then(|| "download the new dmg from GitHub".into());
+        return (!writable_dir(app.parent()?)).then(|| "download the new dmg from GitLab".into());
     }
     if path.contains("/Cellar/") || path.contains("/homebrew/") {
         Some("brew upgrade litty".into())
@@ -182,7 +200,7 @@ pub fn managed_by() -> Option<String> {
     } else if path.starts_with("/usr/") {
         Some("update litty with your package manager".into())
     } else {
-        (!writable_dir(exe.parent()?)).then(|| "download the new release from GitHub".into())
+        (!writable_dir(exe.parent()?)).then(|| "download the new release from GitLab".into())
     }
 }
 
@@ -217,7 +235,7 @@ pub fn stage(version: &str) -> Result<Event, String> {
     let dir = cache_dir().ok_or("no cache directory")?.join("staged-update");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let release = format!("{}/releases/download/v{version}", base());
+    let release = asset_base(&base(), version).ok_or("bad update base URL")?;
     let fetch = |name: &str| -> Result<PathBuf, String> {
         let path = dir.join(name);
         download(&format!("{release}/{name}"), &path)?;
@@ -294,6 +312,19 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.2.1"));
         assert!(!is_newer("garbage", "0.2.1"));
         assert!(is_newer("0.3.0-beta", "0.2.1"));
+    }
+
+    #[test]
+    fn release_urls_use_gitlab() {
+        let base = "https://gitlab.com/sutipojr/litty";
+        assert_eq!(latest_url(base), "https://gitlab.com/sutipojr/litty/-/releases/permalink/latest");
+        assert_eq!(release_tag("https://gitlab.com/sutipojr/litty/-/releases/v0.8.8"), Some("0.8.8".into()));
+        assert_eq!(release_tag("https://example.test/x/latest/"), None);
+        assert_eq!(
+            asset_base(base, "0.8.8").as_deref(),
+            Some("https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/0.8.8")
+        );
+        assert_eq!(asset_base("not a url", "1"), None);
     }
 
     #[test]

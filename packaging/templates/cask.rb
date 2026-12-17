@@ -2,10 +2,10 @@ cask "litty" do
   version "@VERSION@"
   sha256 "@DMG_SHA@"
 
-  url "https://github.com/stawan15/litty/releases/download/v#{version}/litty-#{version}-macos-universal.dmg"
+  url "https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/#{version}/litty-#{version}-macos-universal.dmg"
   name "litty"
   desc "Tiny, fast, zero-config terminal emulator"
-  homepage "https://github.com/stawan15/litty"
+  homepage "https://gitlab.com/sutipojr/litty"
 
   app "litty.app"
   binary "#{appdir}/litty.app/Contents/MacOS/litty"

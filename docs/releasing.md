@@ -38,7 +38,7 @@ Developer Program membership) is intentionally not part of the GitLab pipeline.
 | Variable | Purpose |
 | --- | --- |
 | `MACOS_RUNNER_TAG` | Enables the macOS job. Set to `saas-macos-medium-m1` if the project has GitLab-hosted macOS runners (Premium/Ultimate/open-source), or to a self-hosted Mac runner tag (for example `macos-local`). When unset, the pipeline publishes Linux artifacts only. |
-| `LITTY_SIGNING_KEY` | Ed25519 seed hex; writes `.sig` files for the self-updater. Must match `PUBLIC_KEY` in `src/update.rs` (the same seed as the GitHub `UPDATE_SIGNING_KEY` secret). Generate a new pair with `cargo run --release --example sign -- keygen`, but rotating the key requires updating `PUBLIC_KEY` and shipping that version before old clients can verify the new `.sig` files. |
+| `LITTY_SIGNING_KEY` | Ed25519 seed hex; writes `.sig` files for the self-updater. Must match one of the keys in `PUBLIC_KEYS` in `src/update.rs`. The current key pairs with GitLab releases; the previous key remains trusted for GitHub-mirror releases. Generate a new pair with `cargo run --release --example sign -- keygen`; keep the seed securely backed up (masked GitLab variables cannot be read back). |
 | `WEBSITE_DEPLOY_HOOK` | POSTed after a release to refresh the website |
 | `TAP_TOKEN` | GitHub token with `repo` scope to update `stawan15/homebrew-tap` |
 | `CARGO_REGISTRY_TOKEN` | Token to run `cargo publish` |
@@ -53,7 +53,7 @@ Set these as **Protected + Masked** under **Settings → CI/CD → Variables**:
 
 | Variable | Needed for | Notes |
 | --- | --- | --- |
-| `LITTY_SIGNING_KEY` | `.sig` files for the self-updater | Reuse the seed matching `PUBLIC_KEY` in `src/update.rs`; do not rotate casually |
+| `LITTY_SIGNING_KEY` | `.sig` files for the self-updater | Current release-signing seed matching `PUBLIC_KEYS` in `src/update.rs`; back it up securely |
 | `TAP_TOKEN` | Homebrew tap update | GitHub token with `repo` scope |
 | `CARGO_REGISTRY_TOKEN` | crates.io publish | crates.io API token |
 | `WEBSITE_DEPLOY_HOOK` | Website refresh | Optional deploy hook URL |
@@ -65,8 +65,10 @@ the self-hosted Mac runner.
 > On GitLab Free, either leave `MACOS_RUNNER_TAG` unset for Linux-only releases, or install
 > `gitlab-runner` on a Mac and register it with a tag such as `macos-local`.
 
-## Note on install URLs
+## Distribution URLs
 
-The in-app self-updater (`src/update.rs`), `install.sh`, and the Homebrew templates currently point
-at GitHub Releases. This GitLab pipeline publishes to GitLab Releases and the GitLab Package
-Registry; update those URLs separately if GitLab should become the primary distribution host.
+The in-app self-updater (`src/update.rs`), `install.sh`, Homebrew templates, README and package
+metadata point at GitLab Releases and the GitLab Generic Package Registry as the primary download
+source. The GitHub mirror release workflow remains for legacy clients (and signs with the previous
+key, which new builds also trust). The self-updater checks the GitLab latest-release permalink and
+downloads files from `https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/<version>/<file>`.

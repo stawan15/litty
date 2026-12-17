@@ -4,7 +4,7 @@ version = "0.8.8"
 edition = "2024"
 description = "litty: a tiny, fast, zero-config terminal emulator for macOS and Linux"
 license = "MIT"
-repository = "https://github.com/stawan15/litty"
+repository = "https://gitlab.com/sutipojr/litty"
 readme = "README.md"
 keywords = ["terminal", "terminal-emulator", "tty", "pty"]
 categories = ["command-line-utilities"]
@@ -15,7 +15,7 @@ name = "litty"
 path = "src/main.rs"
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/litty-{ version }-{ target }.tar.gz"
+pkg-url = "https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/{ version }/litty-{ version }-{ target }.tar.gz"
 bin-dir = "litty-{ version }-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
