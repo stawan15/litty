@@ -361,6 +361,9 @@ struct Win {
     icon: CursorIcon,
     /// What the pointer is over in the tab bar, for hover feedback.
     tab_hover: TabHit,
+    /// Last native macOS tab chrome applied, so AppKit is only touched when it changes.
+    #[cfg(target_os = "macos")]
+    chrome: Option<macos::TabChrome>,
     /// Find bar query while the bar is open.
     find: Option<String>,
     /// A short message in the corner ("saved ~/Desktop/…cast") and when it goes away.
@@ -1126,6 +1129,8 @@ impl Win {
             macos::set_background(w, config::get().opacity, config::get().blur);
         }
         self.rebuild();
+        #[cfg(target_os = "macos")]
+        self.sync_tab_chrome();
     }
 
     /// Run a named action from a config keybind (names in `config::ACTIONS`).
@@ -1229,6 +1234,8 @@ impl Win {
         t.grid.dirty.fill(true);
         drop(t);
         self.flash = message.map(|m| (m, Instant::now() + Duration::from_secs(4)));
+        #[cfg(target_os = "macos")]
+        self.sync_tab_chrome();
         self.redraw_soon();
     }
 
@@ -1848,6 +1855,8 @@ impl Win {
             divider_drag: None,
             icon: CursorIcon::Default,
             tab_hover: TabHit::None,
+            #[cfg(target_os = "macos")]
+            chrome: None,
             find: None,
             flash: None,
             pending_paste: None,
@@ -1859,6 +1868,8 @@ impl Win {
         };
         win.rebuild();
         win.new_tab(command, cwd);
+        #[cfg(target_os = "macos")]
+        win.sync_tab_chrome();
         win
     }
 
@@ -1894,6 +1905,8 @@ impl Win {
                 w.set_title(&title);
             }
         }
+        #[cfg(target_os = "macos")]
+        self.sync_tab_chrome();
         if redraw && !self.occluded {
             self.redraw_soon();
         }
@@ -1908,6 +1921,53 @@ impl Win {
         if let Some(tab) = self.tabs.get_mut(ti) {
             tab.title = title;
         }
+        #[cfg(target_os = "macos")]
+        self.sync_tab_chrome();
+    }
+
+    /// Gather the native macOS tab chrome state from the active tab (title, cwd, command status).
+    #[cfg(target_os = "macos")]
+    fn current_tab_chrome(&self) -> macos::TabChrome {
+        let th = crate::theme::theme();
+        let tab = self.tab();
+        let (mut running, mut failed, mut recording, mut cwd) = (false, false, false, None);
+        for pane in &tab.panes {
+            let t = pane.term.lock().unwrap();
+            running |= t.grid.running_since().is_some();
+            failed |= t.grid.last_command_failed();
+            recording |= t.recorder.is_some();
+            if pane.id == tab.active {
+                cwd = t.grid.cwd.clone();
+            }
+        }
+        let (dot, text_color) = if recording {
+            (Some(th.match_tick), th.match_tick)
+        } else if running {
+            (Some(th.accent), th.accent)
+        } else if failed {
+            (Some(th.fail_text), th.fail_text)
+        } else {
+            (None, th.accent)
+        };
+        let title = if tab.title.is_empty() { "shell".to_string() } else { tab.title.clone() };
+        let tooltip = match &cwd {
+            Some(d) if !d.is_empty() => format!("{title}\n{d}"),
+            _ => title.clone(),
+        };
+        macos::TabChrome { title, tooltip, text_color, dot, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
+    }
+
+    /// Apply native macOS window-tab styling when any of its inputs changed.
+    #[cfg(target_os = "macos")]
+    fn sync_tab_chrome(&mut self) {
+        let chrome = self.current_tab_chrome();
+        if self.chrome.as_ref() == Some(&chrome) {
+            return;
+        }
+        if let Some(w) = &self.window {
+            macos::apply_tab_chrome(w, &chrome);
+        }
+        self.chrome = Some(chrome);
     }
 
     /// A program in the visible tab is inside a synchronized update: hold the frame, but not for long.
