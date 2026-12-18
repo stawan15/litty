@@ -77,7 +77,8 @@ pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
         let Some(tab): Option<Retained<AnyObject>> = msg_send![&*win, tab] else { return };
         let title = NSString::from_str(&chrome.title);
         let _: () = msg_send![&*tab, setTitle: &*title];
-        let font: Retained<AnyObject> = msg_send![class!(NSFont), monospacedSystemFontOfSize: 12.0f64, weight: 0.0f64];
+        // Semibold: weights the monospaced title so its status colour reads clearly on the tab bar.
+        let font: Retained<AnyObject> = msg_send![class!(NSFont), monospacedSystemFontOfSize: 12.0f64, weight: 0.3f64];
         let color = ns_color(chrome.text_color, 1.0);
         let attrs: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
         let font_key = NSString::from_str("NSFont");

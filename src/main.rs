@@ -1941,11 +1941,11 @@ impl Win {
             }
         }
         let text_color = if recording {
-            th.match_tick
+            th.tab_recording
         } else if failed {
-            th.fail_text
+            th.tab_failed
         } else if running {
-            th.accent
+            th.tab_running
         } else {
             th.tab_text_active
         };
