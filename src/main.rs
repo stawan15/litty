@@ -51,6 +51,12 @@ use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
 
 nix::ioctl_write_ptr_bad!(tiocswinsz, libc::TIOCSWINSZ, Winsize);
 
+/// Lock a mutex, recovering the inner value if a thread panicked while holding it. A poisoned
+/// terminal lock should not turn every later UI interaction into another panic.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Debug aid: with `LITTY_LOG=file`, every PTY read, key/paste sent and resize is appended
 /// with a timestamp, so display bugs can be replayed exactly.
 pub(crate) fn debug_log(tag: &str, bytes: &[u8]) {
@@ -195,7 +201,7 @@ struct Tab {
 fn tab_state(tab: &Tab, group: usize) -> session::TabState {
     fn layout(node: &Node, tab: &Tab) -> session::Layout {
         match node {
-            Node::Leaf(id) => session::Layout::Pane(tab.panes.iter().find(|p| p.id == *id).and_then(|p| p.term.lock().unwrap().grid.cwd.clone())),
+            Node::Leaf(id) => session::Layout::Pane(tab.panes.iter().find(|p| p.id == *id).and_then(|p| lock(&p.term).grid.cwd.clone())),
             Node::Split { vertical, ratio, a, b } => session::Layout::Split { vertical: *vertical, ratio: *ratio, a: Box::new(layout(a, tab)), b: Box::new(layout(b, tab)) },
         }
     }
@@ -483,7 +489,7 @@ impl Win {
                 let Some(pane) = tab.panes.iter().find(|p| p.id == *id) else { continue };
                 let (cols, rows) = r.grid_size(*rect);
                 debug_log("size", format!("pane {id}: {cols}x{rows}").as_bytes());
-                let mut t = pane.term.lock().unwrap();
+                let mut t = lock(&pane.term);
                 let Term { grid, recorder, .. } = &mut *t;
                 if let Some(r) = recorder.as_mut().filter(|_| (cols, rows) != (grid.cols, grid.rows)) {
                     r.resize(cols, rows);
@@ -496,7 +502,7 @@ impl Win {
                 let _ = unsafe { tiocswinsz(pane.master.as_raw_fd(), &ws) };
             }
             for pane in &tab.panes {
-                pane.term.lock().unwrap().grid.dirty.fill(true);
+                lock(&pane.term).grid.dirty.fill(true);
             }
         }
         r.clear();
@@ -534,7 +540,7 @@ impl Win {
         for (id, rect) in &tab.layout {
             let Some(pane) = tab.panes.iter().find(|p| p.id == *id) else { continue };
             let focused = *id == tab.active;
-            let mut t = pane.term.lock().unwrap();
+            let mut t = lock(&pane.term);
             let cursor_on = self.blink_on || !t.grid.cursor_blink;
             let view = PaneView { rect: *rect, focused, cursor_on, find: if focused { self.find.as_deref() } else { None }, notice: if t.recorder.is_some() { Some(&rec) } else if focused { notice.as_deref() } else { None } };
             r.draw_pane(&mut t.grid, &view);
@@ -545,7 +551,7 @@ impl Win {
         let dividers: Vec<Rect> = tab.dividers.iter().map(|d| d.rect).collect();
         let single = (tab.layout.len() == 1).then(|| tab.panes.iter().find(|p| p.id == tab.active)).flatten();
         match single {
-            Some(pane) => r.draw_chrome(&dividers, Some(&pane.term.lock().unwrap().grid), &titles, self.active, self.tab_hover),
+            Some(pane) => r.draw_chrome(&dividers, Some(&lock(&pane.term).grid), &titles, self.active, self.tab_hover),
             None => r.draw_chrome(&dividers, None, &titles, self.active, self.tab_hover),
         }
         #[cfg(not(target_os = "macos"))]
@@ -603,7 +609,7 @@ impl Win {
 
     /// Working directory of the focused pane (as reported by the shell via OSC 7).
     fn current_dir(&self) -> Option<String> {
-        self.term().lock().unwrap().grid.cwd.clone()
+        lock(self.term()).grid.cwd.clone()
     }
 
     fn open_tab(&mut self) {
@@ -683,14 +689,14 @@ impl Win {
         }
         // The old focused pane is dimmed and the new one lit up: both need repainting.
         for p in &self.tab().panes {
-            p.term.lock().unwrap().grid.dirty.fill(true);
+            lock(&p.term).grid.dirty.fill(true);
         }
         let tab = &mut self.tabs[self.active];
         tab.active = id;
         if self.focused {
             self.report_focus(true);
         }
-        let title = self.term().lock().unwrap().grid.win_title.clone();
+        let title = lock(self.term()).grid.win_title.clone();
         self.refresh_tab_title(self.active);
         if let Some(w) = &self.window {
             w.set_title(if title.is_empty() { "litty" } else { &title });
@@ -702,14 +708,14 @@ impl Win {
         self.active = i;
         self.reset_interaction();
         for p in &self.tabs[i].panes {
-            let mut t = p.term.lock().unwrap();
+            let mut t = lock(&p.term);
             t.grid.dirty.fill(true);
             t.grid.matches.clear();
         }
         if let Some(r) = &mut self.renderer {
             r.clear();
         }
-        let title = self.term().lock().unwrap().grid.win_title.clone();
+        let title = lock(self.term()).grid.win_title.clone();
         self.refresh_tab_title(i);
         if let Some(w) = &self.window {
             w.set_title(if title.is_empty() { "litty" } else { &title });
@@ -873,7 +879,7 @@ impl Win {
     /// Cmd+K: clear screen and scrollback, then have the shell redraw its prompt.
     fn clear_screen(&mut self) {
         let in_alt = {
-            let mut t = self.term().lock().unwrap();
+            let mut t = lock(self.term());
             t.grid.clear_all();
             t.grid.in_alt
         };
@@ -910,7 +916,7 @@ impl Win {
     /// Send user input: snaps the view back to the live screen and clears any selection.
     fn send_input(&mut self, bytes: &[u8]) {
         let changed = {
-            let mut t = self.term().lock().unwrap();
+            let mut t = lock(self.term());
             let g = &mut t.grid;
             let changed = g.scroll > 0 || g.sel.is_some();
             if changed {
@@ -931,7 +937,7 @@ impl Win {
     fn paste(&mut self) {
         let Some(text) = clipboard() else { return };
         let (bracketed, alt) = {
-            let t = self.term().lock().unwrap();
+            let t = lock(self.term());
             (t.grid.bracketed_paste, t.grid.in_alt)
         };
         // Without bracketed paste a shell runs each line as it arrives: ask first.
@@ -960,7 +966,7 @@ impl Win {
 
     /// Send text as a paste: wrapped for programs that asked for bracketed paste.
     fn paste_bytes(&mut self, text: &[u8]) {
-        let bracketed = self.term().lock().unwrap().grid.bracketed_paste;
+        let bracketed = lock(self.term()).grid.bracketed_paste;
         let mut out = Vec::with_capacity(text.len() + 12);
         if bracketed {
             out.extend(b"\x1b[200~");
@@ -979,7 +985,7 @@ impl Win {
     }
 
     fn copy(&mut self) {
-        let text = self.term().lock().unwrap().grid.selection_text();
+        let text = lock(self.term()).grid.selection_text();
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             clipboard_set(text.as_bytes());
         }
@@ -1023,7 +1029,7 @@ impl Win {
 
     fn copy_last_output(&mut self) {
         let term = self.term().clone();
-        if term.lock().unwrap().grid.select_last_output() {
+        if lock(&term).grid.select_last_output() {
             self.copy();
             self.redraw_soon();
         }
@@ -1100,7 +1106,7 @@ impl Win {
             r.clear();
         }
         for p in &self.tab().panes {
-            p.term.lock().unwrap().grid.dirty.fill(true);
+            lock(&p.term).grid.dirty.fill(true);
         }
         self.redraw_soon();
     }
@@ -1110,7 +1116,7 @@ impl Win {
         let recolor = !std::ptr::eq(old, theme::theme());
         let (shape, blink) = grid::default_cursor();
         for p in self.tabs.iter().flat_map(|t| &t.panes) {
-            let mut t = p.term.lock().unwrap();
+            let mut t = lock(&p.term);
             if recolor {
                 t.grid.recolor(old, theme::theme());
             }
@@ -1216,7 +1222,7 @@ impl Win {
     /// Cmd+Shift+R: start or stop recording the focused pane as an asciinema cast.
     fn toggle_recording(&mut self) {
         let term = self.term().clone();
-        let mut t = term.lock().unwrap();
+        let mut t = lock(&term);
         let message = match t.recorder.take() {
             Some(r) => {
                 let path = r.finish();
@@ -1273,7 +1279,7 @@ impl Win {
         let (Some(text), Some(r)) = (self.update_notice().filter(|_| self.flash.is_none()), &self.renderer) else { return false };
         let (x, y, w, h) = r.notice_box(&text, rect);
         let (cx, cy) = (self.cursor.0 as usize, self.cursor.1 as usize);
-        if self.term().lock().unwrap().recorder.is_some() || !(x..x + w).contains(&cx) || !(y..y + h).contains(&cy) {
+        if lock(self.term()).recorder.is_some() || !(x..x + w).contains(&cx) || !(y..y + h).contains(&cy) {
             return false;
         }
         let ready = { let ui = self.ui.borrow(); ui.open && matches!(ui.state, update::State::Available(_)) };
@@ -1290,7 +1296,7 @@ impl Win {
     fn notice_changed(&mut self) {
         self.seen_generation = self.ui.borrow().generation;
         for p in &self.tab().panes {
-            p.term.lock().unwrap().grid.dirty.fill(true);
+            lock(&p.term).grid.dirty.fill(true);
         }
         self.redraw_soon();
     }
@@ -1338,14 +1344,14 @@ impl Win {
         match &e.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.find = None;
-                let mut t = self.term().lock().unwrap();
+                let mut t = lock(self.term());
                 t.grid.matches.clear();
                 t.grid.dirty.fill(true);
                 drop(t);
                 self.redraw_soon();
             }
             Key::Named(NamedKey::Enter) => {
-                let mut t = self.term().lock().unwrap();
+                let mut t = lock(self.term());
                 let n = t.grid.matches.len();
                 if n > 0 {
                     let cur = t.grid.cur_match;
@@ -1377,7 +1383,7 @@ impl Win {
     /// Re-run the search for the current query and jump to the best match.
     fn find_changed(&mut self) {
         let Some(q) = self.find.clone() else { return };
-        let mut t = self.term().lock().unwrap();
+        let mut t = lock(self.term());
         t.grid.find_all(&q);
         if let Some(&(id, ..)) = t.grid.matches.get(t.grid.cur_match) {
             t.grid.scroll_to(id);
@@ -1389,7 +1395,7 @@ impl Win {
 
     /// Scroll so the previous (`dir < 0`) or next prompt is at the top of the view.
     fn jump_prompt(&mut self, dir: i32) {
-        let mut t = self.term().lock().unwrap();
+        let mut t = lock(self.term());
         let g = &mut t.grid;
         let top = g.abs_row(0);
         let target = if dir < 0 {
@@ -1416,7 +1422,7 @@ impl Win {
     }
 
     fn scroll_by(&mut self, delta: isize) {
-        self.term().lock().unwrap().grid.scroll_view(delta);
+        lock(self.term()).grid.scroll_view(delta);
         self.redraw_soon();
     }
 
@@ -1479,7 +1485,7 @@ impl Win {
             return;
         }
         if mods.shift_key() && !mods.control_key() && !mods.alt_key() {
-            let rows = self.term().lock().unwrap().grid.rows as isize;
+            let rows = lock(self.term()).grid.rows as isize;
             match &e.logical_key {
                 Key::Named(NamedKey::PageUp) => return self.scroll_by(rows - 1),
                 Key::Named(NamedKey::PageDown) => return self.scroll_by(1 - rows),
@@ -1494,7 +1500,7 @@ impl Win {
     /// Send a key to the program in the focused pane.
     fn send_key(&mut self, e: &KeyEvent) {
         let (app_cursor, flags) = {
-            let t = self.term().lock().unwrap();
+            let t = lock(self.term());
             (t.grid.app_cursor, t.grid.kbd_flags())
         };
         if let Some(bytes) = kitty_bytes(e, self.mods, flags).or_else(|| key_bytes(e, self.mods, app_cursor)) {
@@ -1504,7 +1510,7 @@ impl Win {
 
     /// Key releases matter only to applications that asked for them (Kitty keyboard protocol).
     fn on_key_release(&mut self, e: &KeyEvent) {
-        let flags = self.term().lock().unwrap().grid.kbd_flags();
+        let flags = lock(self.term()).grid.kbd_flags();
         if flags & kitty::EVENT_TYPES != 0 && !self.mods.super_key() {
             if let Some(bytes) = kitty_bytes(e, self.mods, flags).filter(|b| !b.is_empty()) {
                 self.send(&bytes);
@@ -1590,7 +1596,7 @@ impl Win {
             }
         }
         let term = self.term().clone();
-        let mut t = term.lock().unwrap();
+        let mut t = lock(&term);
         let rect = self.active_rect();
         let Some(r) = &self.renderer else { return };
         let (col, row) = self.cell_at(&t.grid, rect);
@@ -1704,7 +1710,7 @@ impl Win {
         }
         if self.rail_drag {
             let term = self.term().clone();
-            let mut t = term.lock().unwrap();
+            let mut t = lock(&term);
             if let Some(r) = &self.renderer {
                 t.grid.scroll = r.scroll_for_rail_y(&t.grid, y);
             }
@@ -1716,7 +1722,7 @@ impl Win {
             return self.set_icon(if self.tab().dividers[i].vertical { CursorIcon::ColResize } else { CursorIcon::RowResize });
         }
         let term = self.term().clone();
-        let t = term.lock().unwrap();
+        let t = lock(&term);
         let rect = self.active_rect();
         let (col, row) = self.cell_at(&t.grid, rect);
         // Pointer cursor over links (with the modifier held) and over the rail.
@@ -1746,7 +1752,7 @@ impl Win {
     /// Move the selection head to the cell under the mouse (clamped to the pane).
     fn extend_selection(&mut self) {
         let term = self.term().clone();
-        let mut t = term.lock().unwrap();
+        let mut t = lock(&term);
         let (col, row) = self.cell_at(&t.grid, self.active_rect());
         let head = (t.grid.abs_row(row), col);
         let sel = Some((self.anchor, head));
@@ -1773,7 +1779,7 @@ impl Win {
         // The wheel acts on the pane under the mouse, whether or not it has focus.
         let Some((id, rect)) = self.pane_at(self.cursor.0, self.cursor.1) else { return };
         let Some(term) = self.tab().panes.iter().find(|p| p.id == id).map(|p| p.term.clone()) else { return };
-        let mut t = term.lock().unwrap();
+        let mut t = lock(&term);
         let g = &mut t.grid;
         let seq = if g.mouse != 0 && !self.mods.shift_key() {
             let (col, row) = self.cell_at(g, rect);
@@ -1882,7 +1888,7 @@ impl Win {
             let tab = &self.tabs[ti];
             let Some(pane) = tab.panes.iter().find(|p| p.id == id) else { return };
             pane.pending.store(false, Ordering::SeqCst);
-            let mut t = pane.term.lock().unwrap();
+            let mut t = lock(&pane.term);
             let clip = t.grid.clip.take();
             let raw_title = t.grid.title.take();
             let raw_tab_title = if pane_active { t.grid.tab_title.clone() } else { String::new() };
@@ -1916,7 +1922,7 @@ impl Win {
     fn refresh_tab_title(&mut self, ti: usize) {
         let Some(tab) = self.tabs.get(ti) else { return };
         let Some(pane) = tab.panes.iter().find(|p| p.id == tab.active) else { return };
-        let raw = pane.term.lock().unwrap().grid.tab_title.clone();
+        let raw = lock(&pane.term).grid.tab_title.clone();
         let title = if raw.is_empty() { "shell".to_string() } else { raw };
         if let Some(tab) = self.tabs.get_mut(ti) {
             tab.title = title;
@@ -1932,7 +1938,7 @@ impl Win {
         let tab = self.tab();
         let (mut running, mut failed, mut recording, mut cwd) = (false, false, false, None);
         for pane in &tab.panes {
-            let t = pane.term.lock().unwrap();
+            let t = lock(&pane.term);
             running |= t.grid.running_since().is_some();
             failed |= t.grid.last_command_failed();
             recording |= t.recorder.is_some();
@@ -1972,12 +1978,12 @@ impl Win {
 
     /// A program in the visible tab is inside a synchronized update: hold the frame, but not for long.
     fn sync_holds(&self) -> bool {
-        self.tab().panes.iter().any(|p| p.term.lock().unwrap().grid.sync_since.is_some_and(|t| t.elapsed() < SYNC_MAX))
+        self.tab().panes.iter().any(|p| lock(&p.term).grid.sync_since.is_some_and(|t| t.elapsed() < SYNC_MAX))
     }
 
     /// Tell the focused pane's program (mode 1004) that the window gained or lost focus.
     fn report_focus(&mut self, focused: bool) {
-        if self.term().lock().unwrap().grid.focus_events {
+        if lock(self.term()).grid.focus_events {
             self.send(if focused { b"\x1b[I" } else { b"\x1b[O" });
         }
     }
@@ -2014,14 +2020,14 @@ impl Win {
             if dir != 0 {
                 if now >= self.next_autoscroll {
                     self.next_autoscroll = now + AUTOSCROLL;
-                    self.term().lock().unwrap().grid.scroll_view(dir);
+                    lock(self.term()).grid.scroll_view(dir);
                     self.extend_selection();
                     self.redraw_soon();
                 }
                 deadline = Some(deadline.map_or(self.next_autoscroll, |d| d.min(self.next_autoscroll)));
             }
         }
-        let blinking = self.focused && !self.tabs.is_empty() && self.term().lock().unwrap().grid.cursor_blink;
+        let blinking = self.focused && !self.tabs.is_empty() && lock(self.term()).grid.cursor_blink;
         if blinking {
             if now >= self.next_blink {
                 (self.blink_on, self.next_blink) = (!self.blink_on, now + BLINK);
@@ -2064,7 +2070,7 @@ impl Win {
                     } else {
                         r.restore();
                         for pane in self.tabs.iter().flat_map(|t| &t.panes) {
-                            pane.term.lock().unwrap().grid.dirty.fill(true);
+                            lock(&pane.term).grid.dirty.fill(true);
                         }
                         self.redraw_soon();
                     }
@@ -2077,7 +2083,7 @@ impl Win {
                     self.report_focus(f);
                     // Redraw the cursor as solid or hollow.
                     for p in &self.tab().panes {
-                        p.term.lock().unwrap().grid.dirty.fill(true);
+                        lock(&p.term).grid.dirty.fill(true);
                     }
                     self.redraw_soon();
                 }
@@ -2253,7 +2259,7 @@ impl App {
         let tray = self.tray.as_mut()?;
         let ui = self.ui.borrow();
         let panes = self.wins.values().flat_map(|w| w.tabs.iter().flat_map(|t| &t.panes));
-        let since = panes.filter_map(|p| p.term.lock().unwrap().grid.running_since()).min();
+        let since = panes.filter_map(|p| lock(&p.term).grid.running_since()).min();
         // Quick commands (ls, cd) don't make the hamster twitch.
         let running = since.map(|t| t + Duration::from_secs(1));
         let done = self.tray_done.filter(|d| d.1 > now);
@@ -2480,7 +2486,7 @@ impl ApplicationHandler<Ev> for App {
             self.tray_wanted = config::get().tray;
             macos::add_settings_menu();
             let proxy = Mutex::new(self.proxy.clone());
-            macos::set_sink(Box::new(move |a| drop(proxy.lock().unwrap().send_event(Ev::Tray(a)))));
+            macos::set_sink(Box::new(move |a| drop(lock(&proxy).send_event(Ev::Tray(a)))));
             if let Some((mods, key)) = &config::get().quick_terminal {
                 if !macos::key_code(key).is_some_and(|code| macos::register_hotkey(code, *mods)) {
                     eprintln!("litty: can't use quick-terminal = {key} (key or combination unavailable)");
@@ -2641,6 +2647,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("img") {
         std::process::exit(img::main(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
+    update::recover();
     theme::init(config::get().light, &config::get().colors);
     // Launched from Finder or the Dock the working directory is "/": start in the home directory.
     if std::env::current_dir().is_ok_and(|d| d == std::path::Path::new("/")) {
@@ -2757,5 +2764,18 @@ mod tests {
         let (mut p, mut d) = (Vec::new(), Vec::new());
         layout(&root, Rect { x: 0, y: 0, w: 20, h: 10 }, (8, 16), 6, &mut p, &mut d, &mut Vec::new());
         assert_eq!(p.len(), 6);
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers() {
+        let m = Arc::new(Mutex::new(7usize));
+        let other = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _guard = other.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock(&m), 7);
     }
 }

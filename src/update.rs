@@ -272,22 +272,129 @@ pub fn stage(version: &str) -> Result<Event, String> {
     }
 }
 
+const UPDATE_APP: &str = ".litty-update.app";
+const OLD_APP: &str = ".litty-old.app";
+const UPDATE_ORIGIN: &str = ".litty-update-origin";
+
+/// Clean up leftovers from an interrupted update and, on macOS, restore a bundle left half-swapped
+/// by the legacy two-rename fallback. Called once at startup before any update check.
+pub fn recover() {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = app_bundle()
+        && let Some(parent) = app.parent()
+    {
+        recover_bundle(parent, &app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(exe) = exe() {
+        let _ = std::fs::remove_file(exe.with_extension("new"));
+    }
+    if let Some(dir) = cache_dir().map(|d| d.join("staged-update")) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn valid_bundle_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.contains('\0')
+}
+
+/// Recover a macOS app bundle left in a scratch path and remove stale update scratch paths.
+/// `app` is the path the current process was launched from.
+#[cfg(target_os = "macos")]
+fn recover_bundle(parent: &Path, app: &Path) {
+    let old = parent.join(OLD_APP);
+    let new = parent.join(UPDATE_APP);
+    let marker = parent.join(UPDATE_ORIGIN);
+    let is_scratch = |p: &Path| matches!(p.file_name().and_then(|n| n.to_str()), Some(n) if n == OLD_APP || n == UPDATE_APP);
+    let recorded = std::fs::read_to_string(&marker).ok().map(|s| s.trim().to_string()).filter(|n| valid_bundle_name(n));
+    // Only a process launched from a scratch path needs the marker to find the real bundle name;
+    // a normal launch already knows its own path and must not trust a stale marker.
+    let origin = if is_scratch(app) {
+        recorded.map_or_else(|| parent.join("litty.app"), |name| parent.join(name))
+    } else {
+        app.to_path_buf()
+    };
+    // The legacy fallback renamed app → .litty-old.app before moving the new bundle in. If it was
+    // interrupted, put the old bundle back under its real name.
+    if !origin.exists() && old.exists() && origin != old {
+        let _ = std::fs::rename(&old, &origin);
+    }
+    if origin.exists() {
+        for path in [&old, &new] {
+            if path.exists() && path.as_path() != origin.as_path() && path.as_path() != app {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+/// Atomically exchange two paths on macOS (APFS/HFS+ `RENAME_SWAP`), leaving no moment where the
+/// app bundle is missing.
+#[cfg(target_os = "macos")]
+fn swap_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cstr = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+    };
+    let (a, b) = (cstr(a)?, cstr(b)?);
+    // SAFETY: both are valid NUL-terminated paths on the same filesystem.
+    if unsafe { nix::libc::renamex_np(a.as_ptr(), b.as_ptr(), nix::libc::RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn swap_paths(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "RENAME_SWAP is macOS-only"))
+}
+
 /// Swap the staged release in place of the running installation (called as the app exits).
 pub fn apply(staged: &Path) -> Result<(), String> {
     let err = |e: std::io::Error| e.to_string();
     if cfg!(target_os = "macos") {
         let app = app_bundle().ok_or("not running from an app bundle")?;
         let parent = app.parent().ok_or("no parent directory")?;
-        let (new, old) = (parent.join(".litty-update.app"), parent.join(".litty-old.app"));
+        let (new, old, marker) = (parent.join(UPDATE_APP), parent.join(OLD_APP), parent.join(UPDATE_ORIGIN));
         let _ = std::fs::remove_dir_all(&new);
         let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_file(&marker);
         run(Command::new("ditto").arg(staged).arg(&new))?;
-        std::fs::rename(&app, &old).map_err(err)?;
-        if let Err(e) = std::fs::rename(&new, &app) {
-            let _ = std::fs::rename(&old, &app);
-            return Err(e.to_string());
+        match swap_paths(&new, &app) {
+            Ok(()) => {
+                // `new` now holds the previous bundle; remove it now that the swap is complete.
+                let _ = std::fs::remove_dir_all(&new);
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(nix::libc::ENOTSUP) | Some(nix::libc::EINVAL) | Some(nix::libc::ENOSYS)) => {
+                // Filesystem without RENAME_SWAP: fall back to the recoverable two-rename swap.
+                let name = app.file_name().and_then(|n| n.to_str()).ok_or("bad app bundle name")?;
+                if let Err(e) = std::fs::write(&marker, name) {
+                    let _ = std::fs::remove_dir_all(&new);
+                    return Err(e.to_string());
+                }
+                if let Err(e) = std::fs::rename(&app, &old) {
+                    let _ = std::fs::remove_dir_all(&new);
+                    let _ = std::fs::remove_file(&marker);
+                    return Err(e.to_string());
+                }
+                if let Err(e) = std::fs::rename(&new, &app) {
+                    if std::fs::rename(&old, &app).is_ok() {
+                        let _ = std::fs::remove_dir_all(&new);
+                        let _ = std::fs::remove_file(&marker);
+                    }
+                    return Err(e.to_string());
+                }
+                let _ = std::fs::remove_dir_all(&old);
+                let _ = std::fs::remove_file(&marker);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&new);
+                return Err(e.to_string());
+            }
         }
-        let _ = std::fs::remove_dir_all(old);
     } else {
         let exe = exe().ok_or("unknown executable path")?;
         let tmp = exe.with_extension("new");
@@ -338,5 +445,59 @@ mod tests {
         std::fs::write(&sig, [0u8; 10]).unwrap();
         assert!(verify(&file, &sig).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recovers_bundle_and_cleans_update_scratch() {
+        let dir = std::env::temp_dir().join(format!("litty-recover-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Interrupted legacy fallback: original Litty.app was moved to .litty-old.app.
+        let parent = dir.join("Applications");
+        std::fs::create_dir_all(&parent).unwrap();
+        let origin = parent.join("Litty.app");
+        let old = parent.join(OLD_APP);
+        let scratch = parent.join(UPDATE_APP);
+        let marker = parent.join(UPDATE_ORIGIN);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&marker, "Litty.app").unwrap();
+        recover_bundle(&parent, &old);
+        assert!(origin.is_dir(), "old bundle should be restored under its real name");
+        assert!(!old.exists());
+        assert!(!scratch.exists());
+        assert!(!marker.exists());
+
+        // Normal launch after a completed swap: stale scratch dirs are removed, app stays.
+        let app = parent.join("litty.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&marker, "another-app.app").unwrap();
+        recover_bundle(&parent, &app);
+        assert!(app.is_dir());
+        assert!(!old.exists());
+        assert!(!scratch.exists());
+        assert!(!marker.exists());
+        assert!(!parent.join("another-app.app").exists(), "stale marker must not rename scratch bundles");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swap_paths_exchanges_both_directories() {
+        let dir = std::env::temp_dir().join(format!("litty-swap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (dir.join("a.app"), dir.join("b.app"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("name"), "a").unwrap();
+        std::fs::write(b.join("name"), "b").unwrap();
+        swap_paths(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("name")).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(b.join("name")).unwrap(), "a");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

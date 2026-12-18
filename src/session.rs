@@ -63,7 +63,7 @@ pub fn clear() {
 static CLOSED: std::sync::Mutex<Vec<TabState>> = std::sync::Mutex::new(Vec::new());
 
 pub fn closed(tab: TabState) {
-    let mut c = CLOSED.lock().unwrap();
+    let mut c = crate::lock(&CLOSED);
     if c.len() == 10 {
         c.remove(0);
     }
@@ -71,11 +71,11 @@ pub fn closed(tab: TabState) {
 }
 
 pub fn reopen() -> Option<TabState> {
-    CLOSED.lock().unwrap().pop()
+    crate::lock(&CLOSED).pop()
 }
 
 pub fn has_closed() -> bool {
-    !CLOSED.lock().unwrap().is_empty()
+    !crate::lock(&CLOSED).is_empty()
 }
 
 pub fn encode(tabs: &[TabState]) -> String {
