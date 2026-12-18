@@ -49,10 +49,8 @@ pub fn add_tab(existing: &Window, new: &Window) {
 pub struct TabChrome {
     pub title: String,
     pub tooltip: String,
-    /// Colour of the monospaced tab title (theme accent or a status colour).
+    /// Colour of the monospaced tab title: normal label, accent while busy, or a status colour.
     pub text_color: u32,
-    /// Small status dot on the tab: running / failed / recording; None when idle.
-    pub dot: Option<u32>,
     /// Terminal background, so the titlebar/tab area blends with the theme.
     pub background: u32,
     /// False while the window is see-through (`background-opacity < 1`).
@@ -66,7 +64,7 @@ fn ns_color(rgb: u32, alpha: f64) -> Retained<AnyObject> {
 }
 
 /// Style a native window tab while keeping AppKit's tab bar and behaviours: themed titlebar/
-/// background, no separator, monospaced coloured tab title, optional status dot and tooltip.
+/// background, no separator, monospaced coloured tab title and tooltip.
 pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
     let Some(win) = ns_window(w) else { return };
     // SAFETY: AppKit calls on the main thread with valid receivers; all objects are retained locally.
@@ -90,26 +88,9 @@ pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
         let _: () = msg_send![&*tab, setAttributedTitle: &*attr];
         let tip = NSString::from_str(&chrome.tooltip);
         let _: () = msg_send![&*tab, setToolTip: &*tip];
-        if let Some(rgb) = chrome.dot {
-            let view: Retained<AnyObject> = msg_send![class!(NSView), new];
-            let _: () = msg_send![&*view, setWantsLayer: true];
-            let layer: Option<Retained<AnyObject>> = msg_send![&*view, layer];
-            if let Some(layer) = layer {
-                let dot_color = ns_color(rgb, 1.0);
-                let cg: *mut core::ffi::c_void = msg_send![&*dot_color, CGColor];
-                let _: () = msg_send![&*layer, setBackgroundColor: cg];
-                let _: () = msg_send![&*layer, setCornerRadius: 3.5f64];
-            }
-            let width: Retained<AnyObject> = msg_send![&*view, widthAnchor];
-            let wc: Retained<AnyObject> = msg_send![&*width, constraintEqualToConstant: 7.0f64];
-            let _: () = msg_send![&*wc, setActive: true];
-            let height: Retained<AnyObject> = msg_send![&*view, heightAnchor];
-            let hc: Retained<AnyObject> = msg_send![&*height, constraintEqualToConstant: 7.0f64];
-            let _: () = msg_send![&*hc, setActive: true];
-            let _: () = msg_send![&*tab, setAccessoryView: &*view];
-        } else {
-            let _: () = msg_send![&*tab, setAccessoryView: std::ptr::null::<AnyObject>()];
-        }
+        // No accessory view: macOS 26 centres tab labels and parks accessories at the far edge,
+        // leaving a stray floating dot. Status is carried by the title colour instead.
+        let _: () = msg_send![&*tab, setAccessoryView: std::ptr::null::<AnyObject>()];
     }
 }
 
