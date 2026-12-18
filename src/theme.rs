@@ -18,6 +18,13 @@ pub struct Theme {
     pub bar_bg: u32,
     pub tab_text: u32,
     pub tab_text_active: u32,
+    /// Vivid native-tab title colours for running, failed and recording states.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub tab_running: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub tab_failed: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub tab_recording: u32,
     pub rail_track: u32,
     pub rail_thumb: u32,
     pub badge_ok: u32,
@@ -47,6 +54,9 @@ pub const DARK: Theme = Theme {
     bar_bg: 0x16161e,
     tab_text: 0x606b96,
     tab_text_active: 0xc0caf5,
+    tab_running: 0x5cc8ff,
+    tab_failed: 0xff5c7a,
+    tab_recording: 0xffc857,
     rail_track: 0x242738,
     rail_thumb: 0x5b6590,
     badge_ok: 0x606b96,
@@ -74,6 +84,9 @@ pub const LIGHT: Theme = Theme {
     bar_bg: 0xd0d5e3,
     tab_text: 0x5f688c,
     tab_text_active: 0x24428f,
+    tab_running: 0x005fcc,
+    tab_failed: 0xbd1743,
+    tab_recording: 0x9a4d00,
     rail_track: 0xc9cdd9,
     rail_thumb: 0x6f7697,
     badge_ok: 0x5f688c,
@@ -143,6 +156,17 @@ mod tests {
         assert!(contrast(DARK.ansi[0], DARK.bg) > 1.5, "dark ansi[0]: {}", contrast(DARK.ansi[0], DARK.bg));
         // Light secondary chrome, selection and current-match text stay legible.
         assert!(contrast(LIGHT.tab_text, LIGHT.bar_bg) >= 3.0, "light inactive tab: {}", contrast(LIGHT.tab_text, LIGHT.bar_bg));
+        // Native tab status colours stay vivid and readable in both themes.
+        for (name, a, b) in [
+            ("dark running", DARK.tab_running, DARK.bg),
+            ("dark failed", DARK.tab_failed, DARK.bg),
+            ("dark recording", DARK.tab_recording, DARK.bg),
+            ("light running", LIGHT.tab_running, LIGHT.bg),
+            ("light failed", LIGHT.tab_failed, LIGHT.bg),
+            ("light recording", LIGHT.tab_recording, LIGHT.bg),
+        ] {
+            assert!(contrast(a, b) >= 4.5, "{name} tab status: {}", contrast(a, b));
+        }
         assert!(contrast(LIGHT.fg, LIGHT.sel_bg) >= 4.5, "light selection text: {}", contrast(LIGHT.fg, LIGHT.sel_bg));
         assert!(contrast(LIGHT.bg, LIGHT.cur_match_bg) >= 4.5, "light current match: {}", contrast(LIGHT.bg, LIGHT.cur_match_bg));
         assert!(contrast(LIGHT.fail_text, LIGHT.fail_tint) >= 4.5, "light failed text: {}", contrast(LIGHT.fail_text, LIGHT.fail_tint));
