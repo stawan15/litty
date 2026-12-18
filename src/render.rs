@@ -62,16 +62,6 @@ pub enum TabHit {
     None,
 }
 
-/// Small status marker shown on a tab: running/failed command or active recording.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum TabBadge {
-    #[default]
-    Idle,
-    Running,
-    Failed,
-    Recording,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn blend_glyph(fb: &mut [u32], w: usize, clip: [usize; 4], g: &Glyph, ox: usize, oy: usize, ascent: i32, fg: u32) -> bool {
     let [cx0, cy0, cx1, cy1] = clip.map(|v| v as i32);
@@ -230,12 +220,10 @@ const LIGATURE_CACHE_LIMIT: usize = 256;
 /// Inputs of the tab bar as last drawn, so unchanged frames skip re-blending its glyphs.
 struct TabCache {
     tabs: Vec<String>,
-    badges: Vec<TabBadge>,
     active: usize,
     hover: TabHit,
     w: usize,
     bar_h: usize,
-    bar_inset: usize,
     theme: usize,
 }
 
@@ -246,10 +234,8 @@ pub struct Renderer {
     pub w: usize,
     pub h: usize,
     pub pad: usize,
-    /// Height of the tab bar at the top (0 when hidden, e.g. Linux with a single tab).
+    /// Height of the tab bar at the top (0 with a single tab).
     pub bar_h: usize,
-    /// Left pixels reserved in the tab bar (macOS traffic lights).
-    pub bar_inset: usize,
     tmp: Vec<Cell>,
     /// Rows (first, last + 1) whose pixels changed since the last `take_damage`.
     damage: Option<(usize, usize)>,
@@ -282,7 +268,6 @@ impl Renderer {
             h: 0,
             pad,
             bar_h: 0,
-            bar_inset: 0,
             tmp: Vec::new(),
             damage: None,
             released: false,
@@ -577,7 +562,7 @@ impl Renderer {
     }
 
     /// Everything outside the panes: divider lines, the rail (single pane only) and the tab bar.
-    pub fn draw_chrome(&mut self, dividers: &[Rect], rail: Option<&Grid>, tabs: &[String], badges: &[TabBadge], active: usize, tab_hover: TabHit) {
+    pub fn draw_chrome(&mut self, dividers: &[Rect], rail: Option<&Grid>, tabs: &[String], active: usize, tab_hover: TabHit) {
         let u = self.unit();
         for d in dividers {
             let (w, h) = (d.w.min(u), d.h.min(u));
@@ -589,7 +574,7 @@ impl Renderer {
             self.draw_rail(g);
         }
         if self.bar_h > 0 {
-            self.draw_tabs(tabs, badges, active, tab_hover);
+            self.draw_tabs(tabs, active, tab_hover);
         }
     }
 
@@ -789,8 +774,7 @@ impl Renderer {
     /// Width of each tab and of the "+" button that follows the last tab.
     fn tab_widths(&self, n: usize) -> (usize, usize) {
         let plus = self.bar_h;
-        let avail = self.w.saturating_sub(self.bar_inset + plus);
-        ((avail / n.max(1)).min(26 * self.fonts.cell_w), plus)
+        ((self.w.saturating_sub(plus) / n.max(1)).min(26 * self.fonts.cell_w), plus)
     }
 
     /// What is under pixel `x` in the tab bar.
@@ -799,10 +783,6 @@ impl Renderer {
         if tw == 0 {
             return TabHit::None;
         }
-        if x < self.bar_inset {
-            return TabHit::None;
-        }
-        let x = x - self.bar_inset;
         let i = x / tw;
         if i < n {
             // The last two cells of a tab are its close button.
@@ -814,17 +794,15 @@ impl Renderer {
         }
     }
 
-    fn draw_tabs(&mut self, titles: &[String], badges: &[TabBadge], active: usize, hover: TabHit) {
+    fn draw_tabs(&mut self, titles: &[String], active: usize, hover: TabHit) {
         let theme_id = theme() as *const _ as usize;
         if let Some(c) = &self.tab_cache
             && c.active == active
             && c.hover == hover
             && c.w == self.w
             && c.bar_h == self.bar_h
-            && c.bar_inset == self.bar_inset
             && c.theme == theme_id
             && c.tabs.as_slice() == titles
-            && c.badges.as_slice() == badges
         {
             return;
         }
@@ -832,34 +810,24 @@ impl Renderer {
         let mut backup = std::mem::take(&mut self.backup);
         snapshot_rect(&self.fb, self.w, 0, 0, self.w, y1, &mut backup);
         self.muted_marks = true;
-        self.draw_tabs_inner(titles, badges, active, hover);
+        self.draw_tabs_inner(titles, active, hover);
         self.muted_marks = false;
         if !rect_matches(&self.fb, self.w, 0, 0, self.w, y1, &backup) {
             self.mark(0, y1);
         }
         self.backup = backup;
-        self.tab_cache = Some(TabCache {
-            tabs: titles.to_vec(),
-            badges: badges.to_vec(),
-            active,
-            hover,
-            w: self.w,
-            bar_h: self.bar_h,
-            bar_inset: self.bar_inset,
-            theme: theme_id,
-        });
+        self.tab_cache = Some(TabCache { tabs: titles.to_vec(), active, hover, w: self.w, bar_h: self.bar_h, theme: theme_id });
     }
 
-    fn draw_tabs_inner(&mut self, titles: &[String], badges: &[TabBadge], active: usize, hover: TabHit) {
+    fn draw_tabs_inner(&mut self, titles: &[String], active: usize, hover: TabHit) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
         let (tw, plus) = self.tab_widths(titles.len());
         self.fill(0, 0, self.w, self.bar_h, theme().bar_bg);
         let ty = (self.bar_h - ch) / 2;
         // Hover feedback: a subtle tint toward the foreground for inactive tabs and controls.
         let hover_bg = mix_color(theme().bar_bg, theme().fg, 88);
-        let dot = (5 * u).clamp(6, 12);
         for (i, title) in titles.iter().enumerate() {
-            let x = self.bar_inset + i * tw;
+            let x = i * tw;
             let on = i == active;
             let close_hover = hover == TabHit::Close(i);
             if on {
@@ -868,24 +836,13 @@ impl Renderer {
             } else if hover == TabHit::Tab(i) || close_hover {
                 self.fill(x, 0, tw, self.bar_h, hover_bg);
             }
-            let badge = badges.get(i).copied().unwrap_or_default();
-            let status = match badge {
-                TabBadge::Running => Some(theme().accent),
-                TabBadge::Failed => Some(theme().fail_text),
-                TabBadge::Recording => Some(theme().match_tick),
-                TabBadge::Idle => None,
-            };
-            if let Some(color) = status {
-                let cy = (self.bar_h.saturating_sub(dot)) / 2;
-                self.fill(x + cw.saturating_sub(dot / 2 + dot / 4), cy, dot, dot, color);
-            }
             let room = (tw / cw).saturating_sub(5).max(1);
             let label: String = if title.chars().count() > room {
                 title.chars().take(room - 1).chain(['…']).collect()
             } else {
                 title.clone()
             };
-            let color = status.unwrap_or(if on { theme().tab_text_active } else { theme().tab_text });
+            let color = if on { theme().tab_text_active } else { theme().tab_text };
             self.text(&label, x + 2 * cw, ty, color);
             // The close button is visible on the active tab too, and turns red under the pointer.
             let close_color = if close_hover {
@@ -897,7 +854,7 @@ impl Renderer {
             };
             self.text("×", x + tw.saturating_sub(2 * cw), ty, close_color);
         }
-        let px = self.bar_inset + titles.len() * tw;
+        let px = titles.len() * tw;
         let new_hover = hover == TabHit::New;
         if new_hover && px < self.w {
             self.fill(px, 0, plus.min(self.w - px), self.bar_h, hover_bg);
@@ -1314,32 +1271,14 @@ mod tests {
         // Tab bar: unchanged chrome is a no-op, hover changes it, repeat hover is a no-op.
         r.bar_h = r.tab_bar_height();
         let titles = vec!["one".to_string(), "two".to_string()];
-        r.draw_chrome(&[], None, &titles, &[], 0, TabHit::None);
+        r.draw_chrome(&[], None, &titles, 0, TabHit::None);
         r.take_damage();
-        r.draw_chrome(&[], None, &titles, &[], 0, TabHit::None);
+        r.draw_chrome(&[], None, &titles, 0, TabHit::None);
         assert_eq!(r.take_damage(), None, "static tab bar damaged the frame");
-        r.draw_chrome(&[], None, &titles, &[], 0, TabHit::Close(0));
+        r.draw_chrome(&[], None, &titles, 0, TabHit::Close(0));
         assert!(r.take_damage().is_some(), "tab hover must repaint");
-        r.draw_chrome(&[], None, &titles, &[], 0, TabHit::Close(0));
+        r.draw_chrome(&[], None, &titles, 0, TabHit::Close(0));
         assert_eq!(r.take_damage(), None);
-    }
-
-    #[test]
-    fn custom_tab_bar_reserves_traffic_light_inset_and_shows_badges() {
-        let mut r = Renderer::new(28.0, 20);
-        r.resize(700, 400);
-        r.bar_h = r.tab_bar_height();
-        r.bar_inset = 80;
-        assert_eq!(r.tab_hit(10, 2), TabHit::None);
-        assert_eq!(r.tab_hit(80, 2), TabHit::Tab(0));
-        let titles = vec!["one".to_string(), "two".to_string()];
-        let idle = [TabBadge::Idle, TabBadge::Idle];
-        r.draw_chrome(&[], None, &titles, &idle, 0, TabHit::None);
-        r.take_damage();
-        r.draw_chrome(&[], None, &titles, &idle, 0, TabHit::None);
-        assert_eq!(r.take_damage(), None, "unchanged custom tab bar damaged the frame");
-        r.draw_chrome(&[], None, &titles, &[TabBadge::Running, TabBadge::Failed], 0, TabHit::None);
-        assert!(r.take_damage().is_some(), "status dots must repaint");
     }
 
     #[test]
@@ -1353,9 +1292,9 @@ mod tests {
         for i in 0..(rows * 3) {
             p.advance(&mut g, format!("line {i}\r\n").as_bytes());
         }
-        r.draw_chrome(&[], Some(&g), &[], &[], 0, TabHit::None);
+        r.draw_chrome(&[], Some(&g), &[], 0, TabHit::None);
         r.take_damage();
-        r.draw_chrome(&[], Some(&g), &[], &[], 0, TabHit::None);
+        r.draw_chrome(&[], Some(&g), &[], 0, TabHit::None);
         assert_eq!(r.take_damage(), None, "static rail damaged the frame");
     }
 
