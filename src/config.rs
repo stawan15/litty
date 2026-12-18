@@ -207,7 +207,7 @@ fn mtime() -> Option<SystemTime> {
 
 /// Read the file. Each load is leaked: loads happen at startup and when the user changes settings.
 fn load() -> *mut Config {
-    *STAMP.lock().unwrap() = mtime();
+    *crate::lock(&STAMP) = mtime();
     Box::into_raw(Box::new(path().and_then(|p| std::fs::read_to_string(p).ok()).map_or(DEFAULT, |t| parse(&t))))
 }
 
@@ -226,7 +226,7 @@ pub fn get() -> &'static Config {
 
 /// Re-read the file if it changed since the last read; true when it did.
 pub fn reload() -> bool {
-    if mtime() == *STAMP.lock().unwrap() {
+    if mtime() == *crate::lock(&STAMP) {
         return false;
     }
     CONFIG.store(load(), Ordering::Release);
@@ -260,7 +260,7 @@ pub fn set(key: &str, value: &str) {
     let text = std::fs::read_to_string(&p).unwrap_or_default();
     if std::fs::write(&p, set_in(&text, key, value)).is_ok() {
         // The same second as the last read would look unchanged: force it.
-        *STAMP.lock().unwrap() = None;
+        *crate::lock(&STAMP) = None;
         reload();
     }
 }

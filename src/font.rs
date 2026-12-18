@@ -41,7 +41,7 @@ fn config_family() -> Option<&'static Family> {
     // The font named when last looked up; looked up again when the settings name another.
     static CONFIG: Mutex<Option<(String, Option<&'static Family>)>> = Mutex::new(None);
     let want = crate::config::get().font.clone()?;
-    let mut cache = CONFIG.lock().unwrap();
+    let mut cache = crate::lock(&CONFIG);
     if let Some((_, family)) = cache.as_ref().filter(|(name, _)| *name == want) {
         return *family;
     }
@@ -193,7 +193,7 @@ pub struct Glyph {
 /// them ('static) and zooming (which rebuilds `Fonts`) never re-reads or duplicates a file.
 pub(crate) fn font_data(path: &str) -> Option<&'static [u8]> {
     static CACHE: OnceLock<Mutex<HashMap<String, &'static [u8]>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    let mut cache = crate::lock(CACHE.get_or_init(Default::default));
     if let Some(d) = cache.get(path) {
         return Some(d);
     }
@@ -407,7 +407,7 @@ impl Fonts {
             }
         }
         // Fonts fontconfig found earlier (maybe at another zoom level), then ask it about `ch`.
-        let found = fc_found().lock().unwrap().clone();
+        let found = crate::lock(fc_found()).clone();
         for path in found[self.fc_loaded..].iter().copied().chain(std::iter::from_fn(|| fc_lookup(ch)).take(1)) {
             self.fc_loaded += 1;
             if let Some(f) = Face::load(path, 0, px) {
@@ -438,7 +438,7 @@ fn fc_lookup(ch: char) -> Option<&'static str> {
     }
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}", &format!(":charset={:x}", ch as u32)]).output().ok()?;
     let path = String::from_utf8(out.stdout).ok().filter(|p| p.ends_with(".ttf") || p.ends_with(".otf") || p.ends_with(".ttc"))?;
-    let mut found = fc_found().lock().unwrap();
+    let mut found = crate::lock(fc_found());
     if found.contains(&path.as_str()) {
         return None;
     }
