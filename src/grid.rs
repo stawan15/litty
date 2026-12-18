@@ -218,7 +218,7 @@ pub struct Grid {
     pub reply: Vec<u8>,
     /// Pending window title from OSC 0/2, taken by the renderer.
     pub title: Option<String>,
-    /// Last window title (OSC 0/2) and the shorter tab title (OSC 1, else the window title).
+    /// Last window title (OSC 0/2) and the shorter tab title (OSC 0/1, else the window title).
     pub win_title: String,
     pub tab_title: String,
     icon_title_seen: bool,
@@ -1429,7 +1429,15 @@ impl Perform for Grid {
                     }
                 }
             }
-            [b"0" | b"2", title, ..] => {
+            // OSC 0 sets both the icon/tab and window titles; apps like opencode use it to
+            // keep the tab in step with their session, even after the shell's OSC 1.
+            [b"0", title, ..] => {
+                let title = String::from_utf8_lossy(title).into_owned();
+                self.tab_title = title.clone();
+                self.win_title = title.clone();
+                self.title = Some(title);
+            }
+            [b"2", title, ..] => {
                 let title = String::from_utf8_lossy(title).into_owned();
                 if !self.icon_title_seen {
                     self.tab_title = title.clone();
@@ -2134,6 +2142,20 @@ mod tests {
         assert_eq!((g.win_title.as_str(), g.tab_title.as_str()), ("eza --icons", "ls"));
         feed(&mut g, "\x1b]7;file://host.local/Users/a%20b/proj\x1b\\");
         assert_eq!(g.cwd.as_deref(), Some("/Users/a b/proj"));
+    }
+
+    #[test]
+    fn osc0_sets_tab_title_after_osc1() {
+        let mut g = Grid::new(30, 2);
+        // oh-my-zsh sends OSC 2 then OSC 1 at each prompt.
+        feed(&mut g, "\x1b]2;user@host:~/proj\x07\x1b]1;~/proj\x07");
+        assert_eq!((g.win_title.as_str(), g.tab_title.as_str()), ("user@host:~/proj", "~/proj"));
+        // opencode sets OSC 0 as its session title changes: the tab must follow it.
+        feed(&mut g, "\x1b]0;OC | fix tabs\x07");
+        assert_eq!((g.win_title.as_str(), g.tab_title.as_str()), ("OC | fix tabs", "OC | fix tabs"));
+        // A plain window-title update (OSC 2) still leaves the OSC 1 short tab title alone.
+        feed(&mut g, "\x1b]2;long window title\x07");
+        assert_eq!((g.win_title.as_str(), g.tab_title.as_str()), ("long window title", "OC | fix tabs"));
     }
 
     fn text_rows(g: &Grid) -> Vec<String> {
