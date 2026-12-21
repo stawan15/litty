@@ -94,12 +94,42 @@ pub const LIGHT: Theme = Theme {
     cursor_block: None,
 };
 
+/// Lit: litty's signature deep-ink palette with a luminous aqua accent and warm paper foreground.
+pub const LIT: Theme = Theme {
+    fg: 0xe6efe9,
+    bg: 0x0b1014,
+    ansi: [
+        0x283942, 0xff6b7a, 0x62e6a6, 0xffc857, 0x69b7ff, 0xc792ea, 0x58e6c8, 0xd6e2dd, 0x4f6776, 0xff8c98, 0x8ff0c2, 0xffe08a, 0x8cc9ff,
+        0xdab5ff, 0x86f3db, 0xf4fbf7,
+    ],
+    sel_bg: 0x1f4a4a,
+    match_bg: 0x3d3418,
+    cur_match_bg: 0xffc857,
+    match_tick: 0xffc857,
+    fail_tint: 0x2a1a20,
+    fail_text: 0xff6b7a,
+    accent: 0x58e6c8,
+    divider: 0x20323a,
+    cursor_bar: 0xd6f5ea,
+    bar_bg: 0x070b0e,
+    tab_text: 0x56707b,
+    tab_text_active: 0xe6efe9,
+    tab_running: 0x5cf2d4,
+    tab_failed: 0xff6b7a,
+    tab_recording: 0xffc857,
+    rail_track: 0x122026,
+    rail_thumb: 0x3f7f76,
+    badge_ok: 0x58757e,
+    panel_bg: 0x142731,
+    cursor_block: None,
+};
+
 static THEME: AtomicPtr<Theme> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Set the theme, with the config's colour overrides (again when the settings change).
-pub fn init(light: bool, colors: &[(usize, u32)]) {
+pub fn init(light: bool, lit: bool, colors: &[(usize, u32)]) {
     use crate::config::{BACKGROUND, CURSOR, FOREGROUND, SELECTION};
-    let base = if light { &LIGHT } else { &DARK };
+    let base = if lit { &LIT } else if light { &LIGHT } else { &DARK };
     let theme = if colors.is_empty() {
         base
     } else {
@@ -156,7 +186,13 @@ mod tests {
         assert!(contrast(DARK.ansi[0], DARK.bg) > 1.5, "dark ansi[0]: {}", contrast(DARK.ansi[0], DARK.bg));
         // Light secondary chrome, selection and current-match text stay legible.
         assert!(contrast(LIGHT.tab_text, LIGHT.bar_bg) >= 3.0, "light inactive tab: {}", contrast(LIGHT.tab_text, LIGHT.bar_bg));
-        // Native tab status colours stay vivid and readable in both themes.
+        // Lit signature palette: readable body, secondary and status colours.
+        assert!(contrast(LIT.fg, LIT.bg) >= 7.0, "lit fg on bg: {}", contrast(LIT.fg, LIT.bg));
+        assert!(contrast(LIT.tab_text, LIT.bar_bg) >= 3.0, "lit inactive tab: {}", contrast(LIT.tab_text, LIT.bar_bg));
+        for (i, &c) in LIT.ansi.iter().enumerate() {
+            assert!(contrast(c, LIT.bg) >= (if i == 0 || i == 8 { 1.5 } else { 4.5 }), "lit ansi[{i}] on bg: {}", contrast(c, LIT.bg));
+        }
+        // Native tab status colours stay vivid and readable in every theme.
         for (name, a, b) in [
             ("dark running", DARK.tab_running, DARK.bg),
             ("dark failed", DARK.tab_failed, DARK.bg),
@@ -164,6 +200,9 @@ mod tests {
             ("light running", LIGHT.tab_running, LIGHT.bg),
             ("light failed", LIGHT.tab_failed, LIGHT.bg),
             ("light recording", LIGHT.tab_recording, LIGHT.bg),
+            ("lit running", LIT.tab_running, LIT.bg),
+            ("lit failed", LIT.tab_failed, LIT.bg),
+            ("lit recording", LIT.tab_recording, LIT.bg),
         ] {
             assert!(contrast(a, b) >= 4.5, "{name} tab status: {}", contrast(a, b));
         }

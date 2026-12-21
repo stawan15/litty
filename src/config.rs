@@ -1,7 +1,7 @@
 //! Optional settings from `$XDG_CONFIG_HOME/litty/config` (default `~/.config/litty/config`).
 //! litty works without the file; every line is `key = value`, `#` starts a comment:
 //!
-//!   theme = dark | light | auto    (auto follows the system appearance at startup)
+//!   theme = dark | light | lit | auto    (auto follows the system appearance at startup)
 //!   font-size = 14                 (points)
 //!   cursor = block | bar | underline
 //!   cursor-blink = true | false
@@ -26,6 +26,8 @@ use std::time::SystemTime;
 
 pub struct Config {
     pub light: bool,
+    /// The signature "lit" palette (deep ink + luminous aqua accent).
+    pub lit: bool,
     /// Points; when set it wins over the zoom remembered from the last session.
     pub font_size: Option<f32>,
     /// 0 block, 1 underline, 2 bar.
@@ -72,6 +74,7 @@ pub const ACTIONS: &[&str] = &[
 
 const DEFAULT: Config = Config {
     light: false,
+    lit: false,
     font_size: None,
     cursor: 0,
     cursor_blink: false,
@@ -154,7 +157,10 @@ pub fn parse(text: &str) -> Config {
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim().trim_matches('"'));
         match key {
-            "theme" => c.light = value == "light" || (value == "auto" && !system_is_dark()),
+            "theme" => {
+                c.lit = value == "lit";
+                c.light = value == "light" || (value == "auto" && !system_is_dark());
+            }
             "font-size" => {
                 if let Ok(pt) = value.parse::<f32>() {
                     c.font_size = Some(pt.clamp(6.0, 48.0));
@@ -295,7 +301,9 @@ mod tests {
         let c = parse("# comment\ntheme = light\nfont-size = 16 # points\ncursor = \"bar\"\ncursor-blink = true\ntray = false\nunknown = 1\nnonsense\n");
         assert!(c.light && c.font_size == Some(16.0) && c.cursor == 2 && c.cursor_blink && !c.tray);
         let c = parse("font-size = 400\ntheme = dark");
-        assert!(!c.light && c.font_size == Some(48.0));
+        assert!(!c.light && !c.lit && c.font_size == Some(48.0));
+        let c = parse("theme = lit");
+        assert!(c.lit && !c.light);
     }
 
     #[test]

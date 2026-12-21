@@ -28,6 +28,12 @@ fn badge(m: &Mark) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("  "))
 }
 
+/// Command line shown in a Litty Rail hover card, stripped of control characters.
+fn rail_command(m: &Mark) -> String {
+    let raw = m.command.as_deref().filter(|c| !c.is_empty()).unwrap_or("command");
+    raw.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Rect {
     pub x: usize,
@@ -52,6 +58,10 @@ pub struct PaneView<'a> {
     pub find: Option<&'a str>,
     /// Update notice, drawn in the bottom-right corner of the pane.
     pub notice: Option<&'a str>,
+    /// This pane is being recorded (tints the notice border for the Lit Pulse).
+    pub recording: bool,
+    /// Draw the subtle accent glint on the focused pane in a split layout.
+    pub focus_frame: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -60,6 +70,39 @@ pub enum TabHit {
     Close(usize),
     New,
     None,
+}
+
+/// Lit Pulse state carried by a tab: recording wins over running, which wins over a failed command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TabStatus {
+    #[default]
+    Idle,
+    Running,
+    Failed,
+    Recording,
+}
+
+/// A Litty Rail hover card: command line, status colour and absolute line to anchor it to.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RailTip {
+    pub text: String,
+    pub color: u32,
+    pub line: u64,
+}
+
+/// Everything outside the panes: dividers, rail, tab bar and transient overlays.
+pub struct Chrome<'a> {
+    pub dividers: &'a [Rect],
+    pub rail: Option<&'a Grid>,
+    pub tabs: &'a [String],
+    pub statuses: &'a [TabStatus],
+    pub active: usize,
+    pub tab_hover: TabHit,
+    pub rail_tip: Option<&'a RailTip>,
+    /// Soft half of the recording pulse (driven by the window blink timer only while recording).
+    pub pulse: bool,
+    /// Bounds of the focused pane when splits are visible, for the divider glint.
+    pub focused: Option<Rect>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,8 +263,10 @@ const LIGATURE_CACHE_LIMIT: usize = 256;
 /// Inputs of the tab bar as last drawn, so unchanged frames skip re-blending its glyphs.
 struct TabCache {
     tabs: Vec<String>,
+    statuses: Vec<TabStatus>,
     active: usize,
     hover: TabHit,
+    pulse: bool,
     w: usize,
     bar_h: usize,
     theme: usize,
@@ -252,6 +297,8 @@ pub struct Renderer {
     /// Shaped ligature runs: style -> (run text -> glyph ids or None), bounded per style.
     ligature_cache: HashMap<u8, HashMap<String, Option<Vec<u16>>>>,
     tab_cache: Option<TabCache>,
+    /// Reused scratch for the Litty Rail hover label so hover frames don't allocate.
+    tip_buf: String,
     /// Marks are suppressed while repainting a region that is compared pixel-for-pixel instead.
     muted_marks: bool,
     backup: Vec<u32>,
@@ -278,6 +325,7 @@ impl Renderer {
             shape_text: String::new(),
             ligature_cache: HashMap::new(),
             tab_cache: None,
+            tip_buf: String::new(),
             muted_marks: false,
             backup: Vec::new(),
             #[cfg(test)]
@@ -484,7 +532,13 @@ impl Renderer {
             self.draw_find_bar(g, q, view.rect);
         }
         if let Some(n) = view.notice {
-            self.draw_notice(n, view.rect);
+            self.draw_notice(n, view.rect, view.recording);
+        }
+        // Focused-pane identity in splits: a small accent glint on the top-left edge.
+        if view.focused && view.focus_frame {
+            let u = self.unit().max(1);
+            let w = (10 * self.fonts.cell_w).min(view.rect.w);
+            self.fill(view.rect.x, view.rect.y, w, u, theme().accent);
         }
     }
 
@@ -561,20 +615,42 @@ impl Renderer {
         }
     }
 
-    /// Everything outside the panes: divider lines, the rail (single pane only) and the tab bar.
-    pub fn draw_chrome(&mut self, dividers: &[Rect], rail: Option<&Grid>, tabs: &[String], active: usize, tab_hover: TabHit) {
+    /// Everything outside the panes: dividers, the Litty Rail, the tab bar and overlays.
+    pub fn draw_chrome(&mut self, c: &Chrome) {
         let u = self.unit();
-        for d in dividers {
+        for d in c.dividers {
             let (w, h) = (d.w.min(u), d.h.min(u));
             let (x, y) = (d.x + (d.w - w) / 2, d.y + (d.h - h) / 2);
             // The rect is a gap between panes: draw a hairline through its middle along its length.
             if d.w < d.h { self.fill(x, d.y, w, d.h, theme().divider) } else { self.fill(d.x, y, d.w, h, theme().divider) }
         }
-        if let Some(g) = rail {
-            self.draw_rail(g);
+        // Litty identity: the divider segments touching the focused pane glow with the accent.
+        if let Some(f) = c.focused {
+            for d in c.dividers {
+                let (w, h) = (d.w.min(u), d.h.min(u));
+                let (x, y) = (d.x + (d.w - w) / 2, d.y + (d.h - h) / 2);
+                if d.w < d.h {
+                    if f.x + f.w == d.x || f.x == d.x + d.w {
+                        let y0 = d.y.max(f.y);
+                        let y1 = (d.y + d.h).min(f.y + f.h);
+                        if y1 > y0 {
+                            self.fill(x, y0, w, y1 - y0, theme().accent);
+                        }
+                    }
+                } else if f.y + f.h == d.y || f.y == d.y + d.h {
+                    let x0 = d.x.max(f.x);
+                    let x1 = (d.x + d.w).min(f.x + f.w);
+                    if x1 > x0 {
+                        self.fill(x0, y, x1 - x0, h, theme().accent);
+                    }
+                }
+            }
+        }
+        if let Some(g) = c.rail {
+            self.draw_rail(g, c.rail_tip);
         }
         if self.bar_h > 0 {
-            self.draw_tabs(tabs, active, tab_hover);
+            self.draw_tabs(c.tabs, c.statuses, c.active, c.tab_hover, c.pulse);
         }
     }
 
@@ -712,9 +788,50 @@ impl Renderer {
         self.clip = [0, 0, self.w, self.h];
     }
 
-    /// Right rail: scroll position over the whole history, with ticks for failed commands
-    /// and find matches.
-    fn draw_rail(&mut self, g: &Grid) {
+    /// Find the command mark under the pointer on the Litty Rail, for its hover card.
+    pub fn rail_tip(&self, g: &Grid, cursor: (f64, f64)) -> Option<RailTip> {
+        let u = self.unit();
+        let rw = 4 * u;
+        if self.w < self.pad + rw || cursor.0 < self.w.saturating_sub(self.pad) as f64 {
+            return None;
+        }
+        let (y0, y1) = (self.pad + self.bar_h, self.h.saturating_sub(self.pad));
+        if y1 <= y0 {
+            return None;
+        }
+        let hist = g.history_len();
+        if hist == 0 {
+            return None;
+        }
+        let th = y1 - y0;
+        let total = hist + g.rows;
+        let base = g.pushed.saturating_sub(hist as u64);
+        let at = |line: u64| y0 + ((line.saturating_sub(base)) as usize * th / total).min(th - 1);
+        let mut best: Option<(usize, RailTip)> = None;
+        for m in &g.marks {
+            let (line, text, color) = if m.end.is_none() && m.out.is_some() {
+                let line = m.out.unwrap_or(m.start);
+                (line, format!("▶ {} · running", rail_command(m)), theme().tab_running)
+            } else if failed(m) {
+                let detail = badge(m).unwrap_or_else(|| format!("exit {}", m.exit.unwrap_or(1)));
+                (m.start, format!("✕ {} · {detail}", rail_command(m)), theme().tab_failed)
+            } else {
+                continue;
+            };
+            if line < base || line >= g.pushed + g.rows as u64 {
+                continue;
+            }
+            let dist = (cursor.1 - (at(line) as f64 + u as f64)).abs();
+            if dist <= (12 * u) as f64 && best.as_ref().is_none_or(|(d, _)| dist < *d as f64) {
+                best = Some((dist as usize, RailTip { text, color, line }));
+            }
+        }
+        best.map(|(_, tip)| tip)
+    }
+
+    /// Right rail: scroll position over the whole history, failed/running command ticks,
+    /// find matches and the Litty Rail hover card.
+    fn draw_rail(&mut self, g: &Grid, tip: Option<&RailTip>) {
         let u = self.unit();
         let rw = 4 * u;
         if self.w < self.pad + rw {
@@ -732,6 +849,9 @@ impl Renderer {
             self.mark(y0, y1);
         }
         self.backup = backup;
+        if let Some(tip) = tip {
+            self.draw_rail_tip(g, tip);
+        }
     }
 
     fn draw_rail_inner(&mut self, g: &Grid) {
@@ -752,10 +872,19 @@ impl Renderer {
             return;
         }
         let total = hist + g.rows;
-        let at = |line: u64| y0 + ((line - (g.pushed - hist as u64)) as usize * th / total).min(th - 1);
+        let base = g.pushed.saturating_sub(hist as u64);
+        let at = |line: u64| y0 + ((line.saturating_sub(base)) as usize * th / total).min(th - 1);
         self.fill(rx, y0, rw, th, theme().rail_track);
-        for m in g.marks.iter().filter(|m| failed(m) && m.start + hist as u64 >= g.pushed) {
-            self.fill(rx, at(m.start), rw, (2 * u).min(th), theme().fail_text);
+        for m in g.marks.iter().filter(|m| failed(m)) {
+            if m.start >= base && m.start < g.pushed + g.rows as u64 {
+                self.fill(rx, at(m.start), rw, (2 * u).min(th), theme().tab_failed);
+            }
+        }
+        for m in g.marks.iter().filter(|m| m.end.is_none() && m.out.is_some()) {
+            let line = m.out.unwrap_or(m.start);
+            if line >= base && line < g.pushed + g.rows as u64 {
+                self.fill(rx, at(line), rw, (3 * u).min(th), theme().tab_running);
+            }
         }
         for &(id, ..) in g.matches.iter().filter(|m| m.0 + hist as u64 >= g.pushed) {
             self.fill(rx, at(id), rw, u, theme().match_tick);
@@ -765,6 +894,43 @@ impl Renderer {
         let color = if g.scroll > 0 { theme().accent } else { theme().rail_thumb };
         // Thumb is drawn inset so ticks stay visible on both sides.
         self.fill(rx + u, ty.min(y1 - len), rw - 2 * u, len, color);
+    }
+
+    fn draw_rail_tip(&mut self, g: &Grid, tip: &RailTip) {
+        let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
+        let rw = 4 * u;
+        if self.w < self.pad + rw {
+            return;
+        }
+        let rx = self.w - self.pad + self.pad.saturating_sub(rw) / 2;
+        let (y0, y1) = (self.pad + self.bar_h, self.h.saturating_sub(self.pad));
+        let hist = g.history_len();
+        if hist == 0 || y1 <= y0 {
+            return;
+        }
+        let total = hist + g.rows;
+        let th = y1 - y0;
+        let base = g.pushed.saturating_sub(hist as u64);
+        let anchor = y0 + ((tip.line.saturating_sub(base)) as usize * th / total).min(th - 1);
+        let max_chars = (rx.saturating_sub(self.pad + 8 * u) / cw).clamp(8, 56);
+        self.tip_buf.clear();
+        let count = tip.text.chars().count();
+        if count <= max_chars {
+            self.tip_buf.push_str(&tip.text);
+        } else {
+            self.tip_buf.extend(tip.text.chars().take(max_chars.saturating_sub(1)));
+            self.tip_buf.push('…');
+        }
+        let bw = self.tip_buf.chars().count() * cw + 8 * u;
+        let bh = ch + 4 * u;
+        let bx = rx.saturating_sub(bw + 2 * u).max(self.pad);
+        let by = anchor.saturating_sub(bh / 2).clamp(y0, y1.saturating_sub(bh).max(y0));
+        self.clip = [0, 0, self.w, self.h];
+        self.fill(bx, by, bw, bh, tip.color);
+        self.fill(bx + u, by + u, bw.saturating_sub(2 * u), bh.saturating_sub(2 * u), theme().panel_bg);
+        let label = std::mem::take(&mut self.tip_buf);
+        self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
+        self.tip_buf = label;
     }
 
     pub fn tab_bar_height(&self) -> usize {
@@ -794,15 +960,17 @@ impl Renderer {
         }
     }
 
-    fn draw_tabs(&mut self, titles: &[String], active: usize, hover: TabHit) {
+    fn draw_tabs(&mut self, titles: &[String], statuses: &[TabStatus], active: usize, hover: TabHit, pulse: bool) {
         let theme_id = theme() as *const _ as usize;
         if let Some(c) = &self.tab_cache
             && c.active == active
             && c.hover == hover
+            && c.pulse == pulse
             && c.w == self.w
             && c.bar_h == self.bar_h
             && c.theme == theme_id
             && c.tabs.as_slice() == titles
+            && c.statuses.as_slice() == statuses
         {
             return;
         }
@@ -810,16 +978,25 @@ impl Renderer {
         let mut backup = std::mem::take(&mut self.backup);
         snapshot_rect(&self.fb, self.w, 0, 0, self.w, y1, &mut backup);
         self.muted_marks = true;
-        self.draw_tabs_inner(titles, active, hover);
+        self.draw_tabs_inner(titles, statuses, active, hover, pulse);
         self.muted_marks = false;
         if !rect_matches(&self.fb, self.w, 0, 0, self.w, y1, &backup) {
             self.mark(0, y1);
         }
         self.backup = backup;
-        self.tab_cache = Some(TabCache { tabs: titles.to_vec(), active, hover, w: self.w, bar_h: self.bar_h, theme: theme_id });
+        self.tab_cache = Some(TabCache {
+            tabs: titles.to_vec(),
+            statuses: statuses.to_vec(),
+            active,
+            hover,
+            pulse,
+            w: self.w,
+            bar_h: self.bar_h,
+            theme: theme_id,
+        });
     }
 
-    fn draw_tabs_inner(&mut self, titles: &[String], active: usize, hover: TabHit) {
+    fn draw_tabs_inner(&mut self, titles: &[String], statuses: &[TabStatus], active: usize, hover: TabHit, pulse: bool) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
         let (tw, plus) = self.tab_widths(titles.len());
         self.fill(0, 0, self.w, self.bar_h, theme().bar_bg);
@@ -830,11 +1007,31 @@ impl Renderer {
             let x = i * tw;
             let on = i == active;
             let close_hover = hover == TabHit::Close(i);
+            let status = statuses.get(i).copied().unwrap_or_default();
+            let status_color = match status {
+                TabStatus::Running => Some(theme().tab_running),
+                TabStatus::Failed => Some(theme().tab_failed),
+                TabStatus::Recording => Some(theme().tab_recording),
+                TabStatus::Idle => None,
+            };
+            // Lit Pulse: recording gently breathes; running/failed stay bright and steady.
+            let dimmed = status == TabStatus::Recording && !pulse;
+            let line_color = match status_color {
+                Some(c) if dimmed => mix_color(c, theme().bar_bg, 45),
+                Some(c) => c,
+                None => theme().accent,
+            };
             if on {
                 self.fill(x, 0, tw, self.bar_h, def_bg());
-                self.fill(x, 0, tw, 2 * u, theme().accent);
-            } else if hover == TabHit::Tab(i) || close_hover {
-                self.fill(x, 0, tw, self.bar_h, hover_bg);
+                self.fill(x, 0, tw, 2 * u, line_color);
+            } else {
+                if hover == TabHit::Tab(i) || close_hover {
+                    self.fill(x, 0, tw, self.bar_h, hover_bg);
+                }
+                if status != TabStatus::Idle {
+                    // Inactive status tabs keep a slim top line so states stay visible at a glance.
+                    self.fill(x, 0, tw, 2 * u, line_color);
+                }
             }
             let room = (tw / cw).saturating_sub(5).max(1);
             let label: String = if title.chars().count() > room {
@@ -842,11 +1039,16 @@ impl Renderer {
             } else {
                 title.clone()
             };
-            let color = if on { theme().tab_text_active } else { theme().tab_text };
+            let color = match status_color {
+                Some(c) if dimmed => mix_color(c, theme().bar_bg, 55),
+                Some(c) => c,
+                None if on => theme().tab_text_active,
+                None => theme().tab_text,
+            };
             self.text(&label, x + 2 * cw, ty, color);
             // The close button is visible on the active tab too, and turns red under the pointer.
             let close_color = if close_hover {
-                theme().fail_text
+                theme().tab_failed
             } else if on {
                 theme().tab_text_active
             } else {
@@ -911,7 +1113,7 @@ impl Renderer {
         (bx, by, bw, bh)
     }
 
-    fn draw_notice(&mut self, text: &str, rect: Rect) {
+    fn draw_notice(&mut self, text: &str, rect: Rect, recording: bool) {
         let u = self.unit();
         let (bx, by, bw, bh) = self.notice_box(text, rect);
         let label: String = text.chars().take((bw - 8 * u) / self.fonts.cell_w).collect();
@@ -919,7 +1121,8 @@ impl Renderer {
         let mut backup = std::mem::take(&mut self.backup);
         snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
         self.muted_marks = true;
-        self.fill(bx, by, bw, bh, theme().tab_text);
+        let border = if recording { theme().tab_recording } else { theme().tab_text };
+        self.fill(bx, by, bw, bh, border);
         self.fill(bx + u, by + u, bw - 2 * u, bh - 2 * u, theme().panel_bg);
         self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
         self.muted_marks = false;
@@ -1104,6 +1307,20 @@ impl Renderer {
 mod tests {
     use super::*;
 
+    fn chrome<'a>(rail: Option<&'a Grid>, titles: &'a [String], hover: TabHit) -> Chrome<'a> {
+        Chrome {
+            dividers: &[],
+            rail,
+            tabs: titles,
+            statuses: &[],
+            active: 0,
+            tab_hover: hover,
+            rail_tip: None,
+            pulse: true,
+            focused: None,
+        }
+    }
+
     fn frame(notices: &[&str]) -> Vec<u32> {
         let mut r = Renderer::new(28.0, 20);
         r.resize(800, 500);
@@ -1112,7 +1329,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         for n in notices {
             g.dirty.fill(true);
-            r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some(n) });
+            r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some(n), recording: false, focus_frame: false });
         }
         r.fb
     }
@@ -1155,7 +1372,7 @@ mod tests {
         }
         g.scroll_view(10);
         g.dirty.fill(true);
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
         r.draw_pane(&mut g, &view);
         assert!(r.take_damage().is_some(), "the scroll change repaints the view");
         // A cursor blink redraw without any grid change must not touch the history rows.
@@ -1177,7 +1394,7 @@ mod tests {
         let setup = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\nnine\r\nten\r\neleven\r\ntwelve\r\n";
         pa.advance(&mut a, setup.as_bytes());
         pb.advance(&mut b, setup.as_bytes());
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
         r.draw_pane(&mut a, &view);
         r.take_damage();
         // Streaming output: scroll one line and print.
@@ -1208,7 +1425,7 @@ mod tests {
         let (mut pa, mut pb) = (vte::Parser::new(), vte::Parser::new());
         pa.advance(&mut a, setup.as_bytes());
         pb.advance(&mut b, setup.as_bytes());
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some("notice") };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some("notice"), recording: false, focus_frame: false };
         r.draw_pane(&mut a, &view);
         r.take_damage();
         pa.advance(&mut a, b"alpha\r\nbeta\r\n");
@@ -1234,7 +1451,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         let mut p = vte::Parser::new();
         p.advance(&mut g, b"fn main() { a => b }");
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
         r.draw_pane(&mut g, &view);
         let entries: usize = r.ligature_cache.get(&0).map_or(0, |m| m.len());
         assert_eq!(entries, 1, "the symbol run should be shaped and cached once");
@@ -1253,7 +1470,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         let mut p = vte::Parser::new();
         p.advance(&mut g, b"hello world");
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
         r.draw_pane(&mut g, &view);
         r.take_damage();
         // Repainting identical cells (forced by the grid) must not report damage.
@@ -1271,13 +1488,13 @@ mod tests {
         // Tab bar: unchanged chrome is a no-op, hover changes it, repeat hover is a no-op.
         r.bar_h = r.tab_bar_height();
         let titles = vec!["one".to_string(), "two".to_string()];
-        r.draw_chrome(&[], None, &titles, 0, TabHit::None);
+        r.draw_chrome(&chrome(None, &titles, TabHit::None));
         r.take_damage();
-        r.draw_chrome(&[], None, &titles, 0, TabHit::None);
+        r.draw_chrome(&chrome(None, &titles, TabHit::None));
         assert_eq!(r.take_damage(), None, "static tab bar damaged the frame");
-        r.draw_chrome(&[], None, &titles, 0, TabHit::Close(0));
+        r.draw_chrome(&chrome(None, &titles, TabHit::Close(0)));
         assert!(r.take_damage().is_some(), "tab hover must repaint");
-        r.draw_chrome(&[], None, &titles, 0, TabHit::Close(0));
+        r.draw_chrome(&chrome(None, &titles, TabHit::Close(0)));
         assert_eq!(r.take_damage(), None);
     }
 
@@ -1292,9 +1509,9 @@ mod tests {
         for i in 0..(rows * 3) {
             p.advance(&mut g, format!("line {i}\r\n").as_bytes());
         }
-        r.draw_chrome(&[], Some(&g), &[], 0, TabHit::None);
+        r.draw_chrome(&chrome(Some(&g), &[], TabHit::None));
         r.take_damage();
-        r.draw_chrome(&[], Some(&g), &[], 0, TabHit::None);
+        r.draw_chrome(&chrome(Some(&g), &[], TabHit::None));
         assert_eq!(r.take_damage(), None, "static rail damaged the frame");
     }
 
@@ -1310,7 +1527,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         let mut p = vte::Parser::new();
         p.advance(&mut g, "a😀b🎉c".as_bytes());
-        r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: false, find: None, notice: None });
+        r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: false, find: None, notice: None, recording: false, focus_frame: false });
         // The default palette is blue-ish grey, so a strongly yellow/red pixel can only be emoji.
         let coloured = r.fb.iter().filter(|&&px| ((px >> 16) & 255) as i32 - (px & 255) as i32 > 100).count();
         assert!(coloured > 100, "only {coloured} coloured pixels");
@@ -1320,4 +1537,105 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
     }
+    #[test]
+    fn lit_pulse_tab_bar_colors_and_recording_pulse() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(800, 300);
+        r.bar_h = r.tab_bar_height();
+        let titles = vec!["one".to_string(), "two".to_string()];
+        let running = [TabStatus::Running, TabStatus::Idle];
+        let mut c = chrome(None, &titles, TabHit::None);
+        c.statuses = &running;
+        r.draw_chrome(&c);
+        assert_eq!(r.fb[0], theme().tab_running, "running tab uses the vivid running colour");
+        r.take_damage();
+        r.draw_chrome(&c);
+        assert_eq!(r.take_damage(), None, "unchanged tab status must not repaint");
+
+        let failed = [TabStatus::Failed, TabStatus::Idle];
+        c.statuses = &failed;
+        r.draw_chrome(&c);
+        assert!(r.take_damage().is_some(), "status change must repaint");
+        assert_eq!(r.fb[0], theme().tab_failed);
+
+        let recording = [TabStatus::Recording, TabStatus::Idle];
+        c.statuses = &recording;
+        c.pulse = true;
+        r.draw_chrome(&c);
+        r.take_damage();
+        let bright = r.fb[0];
+        c.pulse = false;
+        r.draw_chrome(&c);
+        assert!(r.take_damage().is_some(), "recording pulse half must repaint");
+        let dim = r.fb[0];
+        assert_ne!(bright, dim, "recording pulse toggles the tab accent brightness");
+    }
+
+    #[test]
+    fn litty_rail_hover_card_shows_failed_command_details() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(600, 500);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        for i in 0..(rows * 3) {
+            p.advance(&mut g, format!("line {i}\r\n").as_bytes());
+        }
+        p.advance(&mut g, b"\x1b]133;A\x07$ false\r\n\x1b]133;C;cmdline_url=false\x07out\r\n\x1b]133;D;2\x07");
+        let tip = (r.pad + r.bar_h..r.h - r.pad)
+            .find_map(|y| r.rail_tip(&g, (r.w as f64, y as f64)))
+            .expect("hovering a failed-command rail tick shows a card");
+        assert!(tip.text.contains("false"), "card names the command: {}", tip.text);
+        assert!(tip.text.contains("exit 2"), "card shows the exit status: {}", tip.text);
+        assert_eq!(tip.color, theme().tab_failed);
+
+        let mut r2 = Renderer::new(28.0, 20);
+        r2.resize(600, 500);
+        let mut c = chrome(Some(&g), &[], TabHit::None);
+        r2.draw_chrome(&c);
+        r2.take_damage();
+        c.rail_tip = Some(&tip);
+        r2.draw_chrome(&c);
+        assert!(r2.take_damage().is_some(), "hover card must repaint its rows");
+    }
+
+    #[test]
+    fn focused_split_pane_gets_accent_glint_and_divider() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(500, 400);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let view = PaneView {
+            rect,
+            focused: true,
+            cursor_on: true,
+            find: None,
+            notice: None,
+            recording: false,
+            focus_frame: true,
+        };
+        r.draw_pane(&mut g, &view);
+        assert_eq!(r.fb[rect.y * r.w + rect.x], theme().accent, "focused split pane glint");
+
+        let mut r2 = Renderer::new(28.0, 20);
+        r2.resize(500, 400);
+        let d = Rect { x: 200, y: 20, w: 6, h: 100 };
+        let f = Rect { x: 0, y: 20, w: 200, h: 100 };
+        let c = Chrome {
+            dividers: &[d],
+            rail: None,
+            tabs: &[],
+            statuses: &[],
+            active: 0,
+            tab_hover: TabHit::None,
+            rail_tip: None,
+            pulse: true,
+            focused: Some(f),
+        };
+        r2.draw_chrome(&c);
+        assert_eq!(r2.fb[50 * r2.w + (d.x + 2)], theme().accent, "divider touching the focused pane glows");
+    }
+
 }

@@ -489,7 +489,7 @@ pub fn add_settings_menu() {
 
 /// Settings window controls, by tag: the config key each one writes.
 const SETTINGS: [&str; 11] = ["theme", "font", "font-size", "cursor", "cursor-blink", "background-opacity", "background-blur", "paste-warning", "restore", "tray", ""];
-const THEMES: [&str; 3] = ["dark", "light", "auto"];
+const THEMES: [&str; 4] = ["dark", "light", "lit", "auto"];
 const CURSORS: [&str; 3] = ["block", "bar", "underline"];
 const SIZES: [&str; 11] = ["10", "11", "12", "13", "14", "15", "16", "18", "20", "22", "24"];
 
@@ -533,7 +533,7 @@ pub fn show_settings() {
             let _: () = msg_send![&*b, setState: on as isize];
             tagged(b, tag)
         };
-        let theme = THEMES.iter().position(|t| *t == raw("theme")).unwrap_or(c.light as usize);
+        let theme = THEMES.iter().position(|t| *t == raw("theme")).unwrap_or(if c.lit { 2 } else if c.light { 1 } else { 0 });
         let font: Retained<AnyObject> = msg_send![class!(NSTextField), textFieldWithString: &*str_(c.font.as_deref().unwrap_or(""))];
         let _: () = msg_send![&*font, setPlaceholderString: &*str_("Maple Mono (built in)")];
         let width: Retained<AnyObject> = msg_send![&*font, widthAnchor];
@@ -547,7 +547,7 @@ pub fn show_settings() {
         let open: Retained<AnyObject> = msg_send![class!(NSButton), buttonWithTitle: &*str_("Open Config File…"), target: &*target, action: objc2::sel!(changed:)];
         let empty = || -> Retained<AnyObject> { msg_send![class!(NSGridCell), emptyContentView] };
         let rows: Vec<[Retained<AnyObject>; 2]> = vec![
-            [label("Theme:"), popup(0, &["Dark", "Light", "Match System"], theme)],
+            [label("Theme:"), popup(0, &["Dark", "Light", "Lit", "Match System"], theme)],
             [label("Font:"), font],
             [label("Size:"), popup(2, &SIZES, SIZES.iter().position(|s| *s == size).unwrap_or(4))],
             [label("Cursor:"), popup(3, &["Block", "Bar", "Underline"], c.cursor as usize)],

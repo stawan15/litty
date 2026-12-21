@@ -1,3 +1,4 @@
+mod bench;
 mod boxdraw;
 mod clipboard;
 mod config;
@@ -26,7 +27,7 @@ use nix::libc;
 use nix::pty::Winsize;
 use present::Presenter;
 use pty::{Term, spawn_reader, spawn_shell};
-use render::{PaneView, Rect, Renderer, TabHit};
+use render::{Chrome, PaneView, RailTip, Rect, Renderer, TabHit, TabStatus};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -69,6 +70,13 @@ pub(crate) fn debug_log(tag: &str, bytes: &[u8]) {
         if let Ok(mut f) = file.lock() {
             let _ = writeln!(f, "{:>9.3} {tag} {:?}", t0.elapsed().as_secs_f32(), String::from_utf8_lossy(bytes));
         }
+    }
+}
+
+/// With `LITTY_PROFILE=1`, print startup phase timings to stderr (kept out of normal runs).
+fn profile_log(label: &str, started: Instant) {
+    if std::env::var_os("LITTY_PROFILE").is_some() {
+        eprintln!("litty: {label} {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
     }
 }
 
@@ -209,6 +217,26 @@ fn tab_state(tab: &Tab, group: usize) -> session::TabState {
     tab.root.leaves(&mut leaves);
     let active = leaves.iter().position(|&id| id == tab.active).unwrap_or(0);
     session::TabState { group, active, layout: layout(&tab.root, tab) }
+}
+
+/// Lit Pulse state for a tab: recording wins over running, which wins over a failed command.
+fn tab_status(tab: &Tab) -> TabStatus {
+    let (mut running, mut failed, mut recording) = (false, false, false);
+    for pane in &tab.panes {
+        let t = lock(&pane.term);
+        running |= t.grid.running_since().is_some();
+        failed |= t.grid.last_command_failed();
+        recording |= t.recorder.is_some();
+    }
+    if recording {
+        TabStatus::Recording
+    } else if running {
+        TabStatus::Running
+    } else if failed {
+        TabStatus::Failed
+    } else {
+        TabStatus::Idle
+    }
 }
 
 /// A dropped file's path as typed into a shell: characters the shell treats specially are
@@ -367,6 +395,13 @@ struct Win {
     icon: CursorIcon,
     /// What the pointer is over in the tab bar, for hover feedback.
     tab_hover: TabHit,
+    /// Reused chrome scratch buffers (steady-state frames avoid fresh allocations).
+    titles_buf: Vec<String>,
+    statuses_buf: Vec<TabStatus>,
+    dividers_buf: Vec<Rect>,
+    rec_buf: String,
+    /// Litty Rail hover card currently shown (also tells the pane to repaint when it changes).
+    rail_tip: Option<RailTip>,
     /// Last native macOS tab chrome applied, so AppKit is only touched when it changes.
     #[cfg(target_os = "macos")]
     chrome: Option<macos::TabChrome>,
@@ -511,6 +546,7 @@ impl Win {
 
     /// Rebuild fonts for the current point size / display scale, then re-layout.
     fn rebuild(&mut self) {
+        let started = Instant::now();
         let pad = config::get().padding.unwrap_or(PAD_PT);
         let mut renderer = Renderer::new(self.font_pt * self.scale, (pad * self.scale) as usize);
         if self.occluded {
@@ -522,37 +558,103 @@ impl Win {
             r.resize(size.width as usize, size.height as usize);
         }
         self.relayout();
+        profile_log("renderer/relayout", started);
     }
 
     fn redraw(&mut self) {
         if self.occluded {
             return;
         }
-        // Titles for the tab bar come from per-tab caches kept up to date by pane wakes, so
-        // inactive tabs never need their grids locked while the active tab is drawing.
-        let titles: Vec<String> = if self.tabs.len() > 1 { self.tabs.iter().map(|t| t.title.clone()).collect() } else { Vec::new() };
+        // Reuse per-window scratch buffers; steady-state frames then avoid the old per-frame Vec
+        // and String allocations for titles, statuses, dividers and the recording notice.
+        if self.tabs.len() > 1 {
+            self.titles_buf.truncate(self.tabs.len());
+            for (i, tab) in self.tabs.iter().enumerate() {
+                if let Some(dst) = self.titles_buf.get_mut(i) {
+                    dst.clone_from(&tab.title);
+                } else {
+                    self.titles_buf.push(tab.title.clone());
+                }
+            }
+            self.statuses_buf.clear();
+            self.statuses_buf.extend(self.tabs.iter().map(tab_status));
+        } else {
+            self.titles_buf.clear();
+            self.statuses_buf.clear();
+        }
+        // Litty Rail hover card: compute before drawing panes so a changed card repaints the rows
+        // underneath it instead of leaving stale pixels behind.
+        let new_tip = if self.tab().layout.len() == 1 {
+            let active = self.tab().active;
+            let pane = self.tab().panes.iter().find(|p| p.id == active);
+            match (self.renderer.as_ref(), pane) {
+                (Some(r), Some(pane)) => r.rail_tip(&lock(&pane.term).grid, self.cursor),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if new_tip != self.rail_tip {
+            let active = self.tab().active;
+            if let Some(pane) = self.tab().panes.iter().find(|p| p.id == active) {
+                lock(&pane.term).grid.dirty.fill(true);
+            }
+            self.rail_tip = new_tip;
+        }
         let paste = self.pending_paste.as_ref().map(|p| format!("paste {} line{}? Enter: paste · Esc: cancel", p.1, if p.1 == 1 { "" } else { "s" }));
         let notice = paste.or_else(|| self.flash.as_ref().map(|f| f.0.clone())).or_else(|| self.update_notice());
-        let rec = format!("● rec · {} to stop", if cfg!(target_os = "macos") { "⌘⇧R" } else { "Ctrl+Shift+R" });
+        let recording = self.tab().panes.iter().any(|p| lock(&p.term).recorder.is_some());
+        self.rec_buf.clear();
+        if recording {
+            let glyph = if self.blink_on { "●" } else { "○" };
+            use std::fmt::Write as _;
+            let _ = write!(self.rec_buf, "{glyph} rec · {} to stop", if cfg!(target_os = "macos") { "⌘⇧R" } else { "Ctrl+Shift+R" });
+        }
+        self.dividers_buf.clear();
+        self.dividers_buf.extend(self.tabs[self.active].dividers.iter().map(|d| d.rect));
         let (Some(win), Some(presenter), Some(r)) = (&self.window, &mut self.presenter, &mut self.renderer) else { return };
         let tab = &self.tabs[self.active];
+        let split = tab.layout.len() > 1;
         let mut cursor = (0, 0);
         for (id, rect) in &tab.layout {
             let Some(pane) = tab.panes.iter().find(|p| p.id == *id) else { continue };
             let focused = *id == tab.active;
             let mut t = lock(&pane.term);
             let cursor_on = self.blink_on || !t.grid.cursor_blink;
-            let view = PaneView { rect: *rect, focused, cursor_on, find: if focused { self.find.as_deref() } else { None }, notice: if t.recorder.is_some() { Some(&rec) } else if focused { notice.as_deref() } else { None } };
+            let view = PaneView {
+                rect: *rect,
+                focused,
+                cursor_on,
+                find: if focused { self.find.as_deref() } else { None },
+                notice: if t.recorder.is_some() { Some(&self.rec_buf) } else if focused { notice.as_deref() } else { None },
+                recording: t.recorder.is_some(),
+                focus_frame: split,
+            };
             r.draw_pane(&mut t.grid, &view);
             if focused {
                 cursor = r.cursor_px(&t.grid, *rect);
             }
         }
-        let dividers: Vec<Rect> = tab.dividers.iter().map(|d| d.rect).collect();
+        let focused_rect = if split { tab.layout.iter().find(|(id, _)| *id == tab.active).map(|(_, r)| *r) } else { None };
         let single = (tab.layout.len() == 1).then(|| tab.panes.iter().find(|p| p.id == tab.active)).flatten();
+        let chrome = Chrome {
+            dividers: &self.dividers_buf,
+            rail: None,
+            tabs: &self.titles_buf,
+            statuses: &self.statuses_buf,
+            active: self.active,
+            tab_hover: self.tab_hover,
+            rail_tip: self.rail_tip.as_ref(),
+            pulse: !self.blink_on && self.statuses_buf.contains(&TabStatus::Recording),
+            focused: focused_rect,
+        };
         match single {
-            Some(pane) => r.draw_chrome(&dividers, Some(&lock(&pane.term).grid), &titles, self.active, self.tab_hover),
-            None => r.draw_chrome(&dividers, None, &titles, self.active, self.tab_hover),
+            Some(pane) => {
+                let rail = lock(&pane.term);
+                let chrome = Chrome { rail: Some(&rail.grid), ..chrome };
+                r.draw_chrome(&chrome);
+            }
+            None => r.draw_chrome(&chrome),
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(m) = &self.menu {
@@ -1727,6 +1829,9 @@ impl Win {
         let (col, row) = self.cell_at(&t.grid, rect);
         // Pointer cursor over links (with the modifier held) and over the rail.
         let in_rail = self.tab().layout.len() == 1 && self.renderer.as_ref().is_some_and(|r| x >= (r.w - r.pad) as f64);
+        if in_rail || self.rail_tip.is_some() {
+            self.redraw_soon();
+        }
         let over_link = self.link_modifier() && t.grid.url_at(row, col).is_some();
         self.set_icon(if in_rail || over_link { CursorIcon::Pointer } else { CursorIcon::Default });
         if self.selecting {
@@ -1808,6 +1913,7 @@ impl Win {
     /// Create a window with one tab running `command` (or a login shell). With `join` (macOS) the
     /// window becomes a native tab of that window.
     fn create(el: &ActiveEventLoop, proxy: EventLoopProxy<Ev>, ui: Rc<RefCell<UpdateUi>>, command: &[String], cwd: Option<String>, join: Option<&Window>) -> Win {
+        let created = Instant::now();
         let (w, h, saved_pt) = load_state().unwrap_or((900.0, 560.0, DEFAULT_PT));
         let pt = config::get().font_size.unwrap_or(saved_pt);
         // The title bar follows the chosen theme instead of the system appearance.
@@ -1861,6 +1967,11 @@ impl Win {
             divider_drag: None,
             icon: CursorIcon::Default,
             tab_hover: TabHit::None,
+            titles_buf: Vec::new(),
+            statuses_buf: Vec::new(),
+            dividers_buf: Vec::new(),
+            rec_buf: String::new(),
+            rail_tip: None,
             #[cfg(target_os = "macos")]
             chrome: None,
             find: None,
@@ -1876,6 +1987,7 @@ impl Win {
         win.new_tab(command, cwd);
         #[cfg(target_os = "macos")]
         win.sync_tab_chrome();
+        profile_log("window create", created);
         win
     }
 
@@ -1948,10 +2060,10 @@ impl Win {
         }
         let text_color = if recording {
             th.tab_recording
-        } else if failed {
-            th.tab_failed
         } else if running {
             th.tab_running
+        } else if failed {
+            th.tab_failed
         } else {
             th.tab_text_active
         };
@@ -2027,7 +2139,9 @@ impl Win {
                 deadline = Some(deadline.map_or(self.next_autoscroll, |d| d.min(self.next_autoscroll)));
             }
         }
-        let blinking = self.focused && !self.tabs.is_empty() && lock(self.term()).grid.cursor_blink;
+        let cursor_blink = lock(self.term()).grid.cursor_blink;
+        let recording = self.tab().panes.iter().any(|p| lock(&p.term).recorder.is_some());
+        let blinking = self.focused && !self.tabs.is_empty() && (cursor_blink || recording);
         if blinking {
             if now >= self.next_blink {
                 (self.blink_on, self.next_blink) = (!self.blink_on, now + BLINK);
@@ -2095,8 +2209,15 @@ impl Win {
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position.x, position.y),
             WindowEvent::CursorLeft { .. } => {
-                if self.tab_hover != TabHit::None {
+                if self.tab_hover != TabHit::None || self.rail_tip.is_some() {
+                    self.cursor = (-1.0, -1.0);
                     self.tab_hover = TabHit::None;
+                    if self.rail_tip.take().is_some() {
+                        let active = self.tabs.get(self.active).map(|t| t.active);
+                        if let Some(pane) = active.and_then(|id| self.tabs[self.active].panes.iter().find(|p| p.id == id)) {
+                            lock(&pane.term).grid.dirty.fill(true);
+                        }
+                    }
                     self.redraw_soon();
                 }
             }
@@ -2355,7 +2476,7 @@ impl App {
     /// The config file changed (settings window, or edited by hand): apply it to every window.
     fn apply_settings(&mut self) {
         let old = theme::theme();
-        theme::init(config::get().light, &config::get().colors);
+        theme::init(config::get().light, config::get().lit, &config::get().colors);
         for w in self.wins.values_mut() {
             w.settings_changed(old);
         }
@@ -2643,12 +2764,19 @@ impl ApplicationHandler<Ev> for App {
 }
 
 fn main() {
-    // `litty img FILE...` prints pictures in the current terminal and exits (no window).
+    // `litty img FILE...` prints pictures and `litty bench` runs the headless parser/renderer
+    // benchmark; neither opens a window.
     if std::env::args().nth(1).as_deref() == Some("img") {
         std::process::exit(img::main(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
+    if std::env::args().nth(1).as_deref() == Some("bench") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(bench::run(&args));
+    }
+    let startup = Instant::now();
     update::recover();
-    theme::init(config::get().light, &config::get().colors);
+    theme::init(config::get().light, config::get().lit, &config::get().colors);
+    profile_log("startup", startup);
     // Launched from Finder or the Dock the working directory is "/": start in the home directory.
     if std::env::current_dir().is_ok_and(|d| d == std::path::Path::new("/")) {
         if let Some(home) = std::env::var_os("HOME") {

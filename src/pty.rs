@@ -207,30 +207,42 @@ pub fn spawn_shell(size: &Winsize, command: &[String], cwd: Option<&str>) -> Opt
     }
 }
 
+/// Size of each locked parse slice. A 64 KiB read is parsed in 4 KiB chunks so the UI thread can
+/// interleave input, redraws and wakes even while a command floods the PTY.
+const PARSE_CHUNK: usize = 4096;
+
+/// Parse `bytes` into the grid in bounded slices, releasing the terminal lock between chunks.
+fn feed_output(term: &Mutex<Term>, bytes: &[u8], reply: &mut Vec<u8>) {
+    for chunk in bytes.chunks(PARSE_CHUNK) {
+        // Recover a poisoned lock instead of silently stopping this pane's PTY reader.
+        let mut t = crate::lock(term);
+        let Term { grid, parser, recorder, apc } = &mut *t;
+        apc.split(chunk, |piece| match piece {
+            graphics::Piece::Text(text) => parser.advance(grid, text),
+            graphics::Piece::Apc(payload) => grid.apc(payload),
+        });
+        if let Some(r) = recorder {
+            r.output(chunk);
+        }
+        let r = std::mem::take(&mut grid.reply);
+        reply.extend_from_slice(&r);
+    }
+}
+
 /// Reader thread: parses PTY output straight into the grid (the lock gives backpressure), then
 /// reaps the child and reports the exit.
 pub fn spawn_reader(id: usize, mut pty: File, term: Arc<Mutex<Term>>, pending: Arc<AtomicBool>, exited: Arc<AtomicBool>, pid: i32, proxy: EventLoopProxy<Ev>) {
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 1 << 16];
+        let mut reply = Vec::new();
         loop {
             let n = match pty.read(&mut buf) {
                 Ok(n) if n > 0 => n,
                 _ => break,
             };
             debug_log("out", &buf[..n]);
-            let reply = {
-                // Recover a poisoned lock instead of silently stopping this pane's PTY reader.
-                let mut t = crate::lock(&term);
-                let Term { grid, parser, recorder, apc } = &mut *t;
-                apc.split(&buf[..n], |piece| match piece {
-                    graphics::Piece::Text(text) => parser.advance(grid, text),
-                    graphics::Piece::Apc(payload) => grid.apc(payload),
-                });
-                if let Some(r) = recorder {
-                    r.output(&buf[..n]);
-                }
-                std::mem::take(&mut grid.reply)
-            };
+            reply.clear();
+            feed_output(&term, &buf[..n], &mut reply);
             if !reply.is_empty() {
                 let _ = pty.write_all(&reply);
             }
@@ -271,6 +283,22 @@ mod tests {
         let out = run(&["sh", "-c", "pwd -P; echo $TERM $COLORTERM"], Some("/tmp"));
         assert!(out.contains("tmp"), "{out:?}");
         assert!(out.contains("xterm-256color truecolor"), "{out:?}");
+    }
+
+    #[test]
+    fn chunked_parse_preserves_sequences_across_lock_releases() {
+        let mut grid = Grid::new(40, 6);
+        grid.cell_px = (10, 20);
+        let term = Mutex::new(Term { grid, parser: Parser::new(), recorder: None, apc: Default::default() });
+        // Put an OSC title right across a PARSE_CHUNK boundary.
+        let mut bytes = vec![b'a'; PARSE_CHUNK - 1];
+        bytes.extend_from_slice(b"\x1b]0;chunked title\x07");
+        bytes.extend_from_slice(b"\x1b]7;file://host/tmp\x07");
+        let mut reply = Vec::new();
+        feed_output(&term, &bytes, &mut reply);
+        let t = crate::lock(&term);
+        assert_eq!(t.grid.tab_title, "chunked title");
+        assert_eq!(t.grid.cwd.as_deref(), Some("/tmp"));
     }
 
     #[test]
