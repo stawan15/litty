@@ -37,7 +37,6 @@ pub fn run(args: &[String]) -> i32 {
             find: None,
             notice: None,
             recording: i % 17 == 0,
-            focus_frame: false,
         };
         r.draw_pane(&mut g, &view);
         let _ = r.take_damage();
@@ -45,9 +44,11 @@ pub fn run(args: &[String]) -> i32 {
         r.draw_chrome(&Chrome {
             dividers: &[],
             rail: Some(&g),
+            rail_hover: false,
             tabs: &titles,
             statuses: &statuses,
             active: i % titles.len(),
+            active_status: statuses[i % statuses.len()],
             tab_hover: TabHit::None,
             rail_tip: None,
             pulse: i % 2 == 0,

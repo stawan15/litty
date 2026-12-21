@@ -390,6 +390,8 @@ struct Win {
     next_autoscroll: Instant,
     focused: bool,
     rail_drag: bool,
+    /// Whether the pointer is currently hovering the Litty Rail gutter.
+    rail_hover: bool,
     /// Divider being dragged (index into the active tab's dividers).
     divider_drag: Option<usize>,
     icon: CursorIcon,
@@ -511,7 +513,7 @@ impl Win {
         r.bar_h = if self.tabs.len() > 1 { r.tab_bar_height() } else { 0 };
         let area = r.area();
         let cell = (r.fonts.cell_w, r.fonts.cell_h);
-        let gap = 6 * r.unit();
+        let gap = 8 * r.unit();
         for tab in &mut self.tabs {
             tab.layout.clear();
             tab.dividers.clear();
@@ -628,7 +630,6 @@ impl Win {
                 find: if focused { self.find.as_deref() } else { None },
                 notice: if t.recorder.is_some() { Some(&self.rec_buf) } else if focused { notice.as_deref() } else { None },
                 recording: t.recorder.is_some(),
-                focus_frame: split,
             };
             r.draw_pane(&mut t.grid, &view);
             if focused {
@@ -636,16 +637,19 @@ impl Win {
             }
         }
         let focused_rect = if split { tab.layout.iter().find(|(id, _)| *id == tab.active).map(|(_, r)| *r) } else { None };
+        let active_status = tab_status(tab);
         let single = (tab.layout.len() == 1).then(|| tab.panes.iter().find(|p| p.id == tab.active)).flatten();
         let chrome = Chrome {
             dividers: &self.dividers_buf,
             rail: None,
+            rail_hover: self.rail_hover || self.rail_drag,
             tabs: &self.titles_buf,
             statuses: &self.statuses_buf,
             active: self.active,
+            active_status,
             tab_hover: self.tab_hover,
             rail_tip: self.rail_tip.as_ref(),
-            pulse: !self.blink_on && self.statuses_buf.contains(&TabStatus::Recording),
+            pulse: !self.blink_on && (self.statuses_buf.contains(&TabStatus::Recording) || active_status == TabStatus::Recording),
             focused: focused_rect,
         };
         match single {
@@ -1704,7 +1708,7 @@ impl Win {
         let (col, row) = self.cell_at(&t.grid, rect);
 
         // The right rail scrolls through history (shown when the tab has a single pane).
-        if code == 0 && pressed && self.tab().layout.len() == 1 && self.cursor.0 >= (r.w - r.pad) as f64 && t.grid.history_len() > 0 {
+        if code == 0 && pressed && self.tab().layout.len() == 1 && r.rail_zone(self.cursor.0) && t.grid.history_len() > 0 {
             self.rail_drag = true;
             t.grid.scroll = r.scroll_for_rail_y(&t.grid, self.cursor.1);
             drop(t);
@@ -1828,8 +1832,11 @@ impl Win {
         let rect = self.active_rect();
         let (col, row) = self.cell_at(&t.grid, rect);
         // Pointer cursor over links (with the modifier held) and over the rail.
-        let in_rail = self.tab().layout.len() == 1 && self.renderer.as_ref().is_some_and(|r| x >= (r.w - r.pad) as f64);
-        if in_rail || self.rail_tip.is_some() {
+        let in_rail = self.tab().layout.len() == 1 && self.renderer.as_ref().is_some_and(|r| r.rail_zone(x));
+        if in_rail != self.rail_hover {
+            self.rail_hover = in_rail;
+            self.redraw_soon();
+        } else if in_rail || self.rail_tip.is_some() {
             self.redraw_soon();
         }
         let over_link = self.link_modifier() && t.grid.url_at(row, col).is_some();
@@ -1964,6 +1971,7 @@ impl Win {
             next_autoscroll: Instant::now(),
             focused: true,
             rail_drag: false,
+            rail_hover: false,
             divider_drag: None,
             icon: CursorIcon::Default,
             tab_hover: TabHit::None,
@@ -2058,21 +2066,21 @@ impl Win {
                 cwd = t.grid.cwd.clone();
             }
         }
-        let text_color = if recording {
-            th.tab_recording
+        let (status_color, text_color) = if recording {
+            (Some(th.tab_recording), th.tab_text)
         } else if running {
-            th.tab_running
+            (Some(th.tab_running), th.tab_text)
         } else if failed {
-            th.tab_failed
+            (Some(th.tab_failed), th.tab_text)
         } else {
-            th.tab_text_active
+            (None, th.tab_text_active)
         };
         let title = if tab.title.is_empty() { "shell".to_string() } else { tab.title.clone() };
         let tooltip = match &cwd {
             Some(d) if !d.is_empty() => format!("{title}\n{d}"),
             _ => title.clone(),
         };
-        macos::TabChrome { title, tooltip, text_color, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
+        macos::TabChrome { title, tooltip, text_color, status_color, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
     }
 
     /// Apply native macOS window-tab styling when any of its inputs changed.

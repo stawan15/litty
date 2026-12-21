@@ -45,8 +45,9 @@ settings with native controls; on Linux, Ctrl+Shift+, (or Settings… in the rig
 opens the file in your editor. The file is `~/.config/litty/config`
 (`$XDG_CONFIG_HOME/litty/config`), one `key = value` per line, `#` for comments:
 
-    theme = dark          # dark | light | lit | auto (auto follows the system appearance at startup)
+    theme = lit           # lit | lit-light | dark | light | auto (auto follows system appearance)
     font-size = 14        # points; overrides the zoom remembered from the last session
+    line-height = 1.15    # multiplier (1.0 … 1.8); extra leading is centered around each glyph
     cursor = block        # block | bar | underline
     cursor-blink = false
     tray = true           # macOS menu-bar hamster; false removes it
@@ -114,8 +115,8 @@ quit. When nothing is happening it stays still and costs no CPU.
 ## What makes it different
 
 - **Command blocks.** With zsh, bash (4.4+ for command names) or fish (all auto-enabled) or any shell that emits OSC 133, failed commands
-  get a faint red tint on their output, and slow or failing commands show `exit N  1.2s` at the
-  end of the command line. Cmd+Up / Cmd+Down jump between prompts. Cmd+Shift+C copies the last
+  get a left-gutter accent bar and a faint rose tint on their output, and slow or failing commands
+  show a pill chip (`exit N · 1.2s`) at the end of the command line. Cmd+Up / Cmd+Down jump between prompts. Cmd+Shift+C copies the last
   command's output (without the prompt); Cmd-click a prompt to select that command's output.
 - **Done notifications.** When a command that ran 8 s or longer finishes while litty is in the
   background, the Dock icon bounces, the menu-bar hamster cheers (exit 0) or looks dizzy (failure),
@@ -129,13 +130,16 @@ quit. When nothing is happening it stays still and costs no CPU.
   your Desktop; press it again to stop. Play it with `asciinema play` or embed it on a web page.
 - **Tabs and splits.** Cmd+T opens a tab in the current directory. On macOS tabs are native window
   tabs (real NSWindows in one tab group: drag to detach, Mission Control, the system tab bar); on
-  Linux litty draws its own tab bar. **Lit Pulse** colours show running (luminous aqua), failed
-  (coral red) and recording (amber) tabs at a glance; recording gently breathes. With native
-  tabs, the duplicate titlebar title is hidden and single windows keep their title. Cmd+D splits right,
-  Cmd+Shift+D splits down; drag a divider to resize; inactive panes are dimmed, and the focused pane
-  gets a subtle accent glint and glowing divider edge. Cmd+Shift+Enter zooms one pane.
-- **Lit palette.** `theme = lit` selects litty's signature deep-ink palette with a luminous aqua
-  accent and warm paper foreground, tuned to stay readable in every state.
+  Linux litty draws a rounded-pill tab bar. **Lit Pulse** colours show running (luminous aqua), failed
+  (coral red) and recording (amber) states via a quiet status dot on native/custom tabs and a crisp
+  2px top-edge viewport strip on the active window so AppKit never overrides it; recording gently
+  breathes. With native tabs, the duplicate titlebar title is hidden and single windows keep their
+  title. Cmd+D splits right, Cmd+Shift+D splits down; drag a divider to resize; inactive panes shift
+  softly darker/lighter and dim their text, and the divider edge touching the focused pane carries a
+  muted accent tint. Cmd+Shift+Enter zooms one pane.
+- **Lit palette.** `theme = lit` (default) selects litty's Quiet Ink deep-ink palette with a
+  luminous aqua accent, warm amber highlight and warm paper foreground; `theme = lit-light` is its
+  paired Warm Paper light companion. Tokyo Night remains available as `dark` / `light`.
 - **Reflow.** Resizing re-wraps lines (prompts stay intact), keeping the cursor on its text.
 - **Ligatures** (`=>`, `!=`, `->`, `<=`, `|>`, ...) with Maple Mono, plus bold-as-bright colours,
   block / underline / bar cursors (blinking when an application asks), double-click to select a

@@ -49,8 +49,10 @@ pub fn add_tab(existing: &Window, new: &Window) {
 pub struct TabChrome {
     pub title: String,
     pub tooltip: String,
-    /// Colour of the monospaced tab title: normal label, accent while busy, or a status colour.
+    /// Colour of the clean tab title text (neutral label for both idle and status tabs).
     pub text_color: u32,
+    /// Optional Lit Pulse status colour painted as a subtle leading dot (no underline).
+    pub status_color: Option<u32>,
     /// Terminal background, so the titlebar/tab area blends with the theme.
     pub background: u32,
     /// False while the window is see-through (`background-opacity < 1`).
@@ -80,7 +82,7 @@ pub fn sync_title_visibility(w: &Window) {
 }
 
 /// Style a native window tab while keeping AppKit's tab bar and behaviours: themed titlebar/
-/// background, no separator, monospaced coloured tab title and tooltip.
+/// background, no separator, calm system-font title, optional status dot and tooltip.
 pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
     let Some(win) = ns_window(w) else { return };
     sync_title_visibility(w);
@@ -92,22 +94,33 @@ pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
         let bg = ns_color(chrome.background, if chrome.opaque { 1.0 } else { 0.0 });
         let _: () = msg_send![&*win, setBackgroundColor: &*bg];
         let Some(tab): Option<Retained<AnyObject>> = msg_send![&*win, tab] else { return };
-        let title = NSString::from_str(&chrome.title);
-        let _: () = msg_send![&*tab, setTitle: &*title];
-        // Semibold: weights the monospaced title so its status colour reads clearly on the tab bar.
-        let font: Retained<AnyObject> = msg_send![class!(NSFont), monospacedSystemFontOfSize: 12.0f64, weight: 0.3f64];
-        let color = ns_color(chrome.text_color, 1.0);
-        let attrs: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
+        let plain_title = NSString::from_str(&chrome.title);
+        let _: () = msg_send![&*tab, setTitle: &*plain_title];
+        // Native proportional regular font blends calmly with macOS window tabs; the active tab's
+        // Lit Pulse status is carried by the viewport top-edge strip so AppKit never overrides it.
+        let font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: 12.0f64, weight: 0.0f64];
+        let text_color = ns_color(chrome.text_color, 1.0);
         let font_key = NSString::from_str("NSFont");
         let color_key = NSString::from_str("NSColor");
+        let attrs: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
         let _: () = msg_send![&*attrs, setObject: &*font, forKey: &*font_key];
-        let _: () = msg_send![&*attrs, setObject: &*color, forKey: &*color_key];
-        let attr: Retained<AnyObject> = msg_send![msg_send![class!(NSAttributedString), alloc], initWithString: &*title, attributes: &*attrs];
+        let _: () = msg_send![&*attrs, setObject: &*text_color, forKey: &*color_key];
+        let attr: Retained<AnyObject> = if let Some(rgb) = chrome.status_color {
+            let full = format!("● {}", chrome.title);
+            let full_ns = NSString::from_str(&full);
+            let m_attr: Retained<AnyObject> = msg_send![msg_send![class!(NSMutableAttributedString), alloc], initWithString: &*full_ns, attributes: &*attrs];
+            let dot_color = ns_color(rgb, 1.0);
+            let dot_range = NSRange::new(0, "●".encode_utf16().count());
+            let _: () = msg_send![&*m_attr, addAttribute: &*color_key, value: &*dot_color, range: dot_range];
+            m_attr
+        } else {
+            msg_send![msg_send![class!(NSAttributedString), alloc], initWithString: &*plain_title, attributes: &*attrs]
+        };
         let _: () = msg_send![&*tab, setAttributedTitle: &*attr];
         let tip = NSString::from_str(&chrome.tooltip);
         let _: () = msg_send![&*tab, setToolTip: &*tip];
         // No accessory view: macOS 26 centres tab labels and parks accessories at the far edge,
-        // leaving a stray floating dot. Status is carried by the title colour instead.
+        // leaving a stray floating dot.
         let _: () = msg_send![&*tab, setAccessoryView: std::ptr::null::<AnyObject>()];
     }
 }
@@ -422,7 +435,7 @@ impl Drop for Tray {
 
 // Right-click menu, settings window, see-through background and Dock badge.
 
-use objc2_foundation::{NSPoint, NSRect};
+use objc2_foundation::{NSPoint, NSRange, NSRect};
 use std::cell::RefCell;
 
 /// A native right-click menu at the mouse: (title, action from `config::ACTIONS`, enabled);
@@ -505,17 +518,66 @@ pub fn add_settings_menu() {
 }
 
 /// Settings window controls, by tag: the config key each one writes.
-const SETTINGS: [&str; 11] = ["theme", "font", "font-size", "cursor", "cursor-blink", "background-opacity", "background-blur", "paste-warning", "restore", "tray", ""];
-const THEMES: [&str; 4] = ["dark", "light", "lit", "auto"];
+const SETTINGS: [&str; 13] = [
+    "theme",
+    "font",
+    "font-size",
+    "line-height",
+    "padding",
+    "cursor",
+    "cursor-blink",
+    "background-opacity",
+    "background-blur",
+    "paste-warning",
+    "restore",
+    "tray",
+    "",
+];
+const THEMES: [&str; 5] = ["lit", "lit-light", "dark", "light", "auto"];
 const CURSORS: [&str; 3] = ["block", "bar", "underline"];
 const SIZES: [&str; 11] = ["10", "11", "12", "13", "14", "15", "16", "18", "20", "22", "24"];
+const LINE_HEIGHTS: [&str; 6] = ["1.0", "1.08", "1.15", "1.22", "1.3", "1.4"];
+const PADDINGS: [&str; 6] = ["4", "8", "10", "12", "16", "20"];
 
-thread_local! {
-    /// The settings window once made (kept, so reopening it is instant), and its controls' target.
-    static SETTINGS_WINDOW: RefCell<Option<(Retained<AnyObject>, Retained<Target>)>> = const { RefCell::new(None) };
+/// Five representative palette colours `(bg, fg, accent, failed, recording)` for Settings swatches.
+fn theme_swatches(idx: usize) -> [u32; 5] {
+    use crate::theme::{DARK, LIGHT, LIT, LIT_LIGHT};
+    let t = match idx {
+        1 => &LIT_LIGHT,
+        2 => &DARK,
+        3 => &LIGHT,
+        _ => &LIT,
+    };
+    [t.bg, t.fg, t.accent, t.tab_failed, t.tab_recording]
 }
 
-/// Show the settings window: the common settings as native controls, applied as they change.
+thread_local! {
+    /// The settings window once made (kept, so reopening it is instant), its controls' target,
+    /// opacity readout label, and live theme swatch views.
+    static SETTINGS_WINDOW: RefCell<Option<(Retained<AnyObject>, Retained<Target>)>> = const { RefCell::new(None) };
+    static OPACITY_LABEL: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static SWATCH_VIEWS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Update the five palette swatch circles and border colour for `theme_idx`.
+unsafe fn paint_swatches(swatches: &[Retained<AnyObject>], theme_idx: usize) {
+    let colors = theme_swatches(theme_idx);
+    let border = ns_color(0x808080, 0.35);
+    let border_cg: *const c_void = unsafe { msg_send![&*border, CGColor] };
+    for (view, rgb) in swatches.iter().zip(colors) {
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = msg_send![&**view, layer];
+            if let Some(layer) = layer {
+                let c = ns_color(rgb, 1.0);
+                let cg: *const c_void = msg_send![&*c, CGColor];
+                let _: () = msg_send![&*layer, setBackgroundColor: cg];
+                let _: () = msg_send![&*layer, setBorderColor: border_cg];
+            }
+        }
+    }
+}
+
+/// Show the settings window: grouped native controls, live theme swatches and instant apply.
 pub fn show_settings() {
     // SAFETY: AppKit calls on the main thread with valid receivers; objects are retained while used.
     unsafe {
@@ -537,6 +599,14 @@ pub fn show_settings() {
             view
         };
         let label = |text: &str| -> Retained<AnyObject> { msg_send![class!(NSTextField), labelWithString: &*str_(text)] };
+        let section = |text: &str| -> Retained<AnyObject> {
+            let l = label(text);
+            let f: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: 11.0f64, weight: 0.3f64];
+            let col: Retained<AnyObject> = msg_send![class!(NSColor), secondaryLabelColor];
+            let _: () = msg_send![&*l, setFont: &*f];
+            let _: () = msg_send![&*l, setTextColor: &*col];
+            l
+        };
         let popup = |tag: isize, titles: &[&str], selected: usize| {
             let p: Retained<AnyObject> = msg_send![msg_send![class!(NSPopUpButton), alloc], initWithFrame: NSRect::ZERO, pullsDown: false];
             for t in titles {
@@ -550,32 +620,6 @@ pub fn show_settings() {
             let _: () = msg_send![&*b, setState: on as isize];
             tagged(b, tag)
         };
-        let theme = THEMES.iter().position(|t| *t == raw("theme")).unwrap_or(if c.lit { 2 } else if c.light { 1 } else { 0 });
-        let font: Retained<AnyObject> = msg_send![class!(NSTextField), textFieldWithString: &*str_(c.font.as_deref().unwrap_or(""))];
-        let _: () = msg_send![&*font, setPlaceholderString: &*str_("Maple Mono (built in)")];
-        let width: Retained<AnyObject> = msg_send![&*font, widthAnchor];
-        let min: Retained<AnyObject> = msg_send![&*width, constraintGreaterThanOrEqualToConstant: 220.0f64];
-        let _: () = msg_send![&*min, setActive: true];
-        let font = tagged(font, 1);
-        let size = format!("{}", c.font_size.unwrap_or(14.0));
-        let slider: Retained<AnyObject> = msg_send![class!(NSSlider), sliderWithValue: (c.opacity * 100.0) as f64, minValue: 30.0f64, maxValue: 100.0f64, target: &*target, action: objc2::sel!(changed:)];
-        let _: () = msg_send![&*slider, setContinuous: false];
-        let slider = tagged(slider, 5);
-        let open: Retained<AnyObject> = msg_send![class!(NSButton), buttonWithTitle: &*str_("Open Config File…"), target: &*target, action: objc2::sel!(changed:)];
-        let empty = || -> Retained<AnyObject> { msg_send![class!(NSGridCell), emptyContentView] };
-        let rows: Vec<[Retained<AnyObject>; 2]> = vec![
-            [label("Theme:"), popup(0, &["Dark", "Light", "Lit", "Match System"], theme)],
-            [label("Font:"), font],
-            [label("Size:"), popup(2, &SIZES, SIZES.iter().position(|s| *s == size).unwrap_or(4))],
-            [label("Cursor:"), popup(3, &["Block", "Bar", "Underline"], c.cursor as usize)],
-            [empty(), check(4, "Blink", c.cursor_blink)],
-            [label("Background:"), slider],
-            [empty(), check(6, "Blur behind the window", c.blur)],
-            [label("Behaviour:"), check(7, "Ask before pasting several lines", c.paste_warning)],
-            [empty(), check(8, "Reopen tabs and splits at launch", c.restore)],
-            [empty(), check(9, "Show the hamster in the menu bar", c.tray)],
-            [empty(), tagged(open, 10)],
-        ];
         let array = |views: &[Retained<AnyObject>]| -> Retained<AnyObject> {
             let a: Retained<AnyObject> = msg_send![class!(NSMutableArray), new];
             for v in views {
@@ -583,14 +627,116 @@ pub fn show_settings() {
             }
             a
         };
+        let hstack = |views: &[Retained<AnyObject>], spacing: f64| -> Retained<AnyObject> {
+            let s: Retained<AnyObject> = msg_send![class!(NSStackView), stackViewWithViews: &*array(views)];
+            let _: () = msg_send![&*s, setOrientation: 0isize]; // horizontal
+            let _: () = msg_send![&*s, setAlignment: 12isize]; // NSLayoutAttributeCenterY
+            let _: () = msg_send![&*s, setSpacing: spacing];
+            s
+        };
+        let default_theme = match (c.lit, c.light) {
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, false) => 2,
+            (false, true) => 3,
+        };
+        let theme = THEMES.iter().position(|t| *t == raw("theme")).unwrap_or(default_theme);
+        // Live palette swatch dots next to the theme picker.
+        let mut swatches = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let v: Retained<AnyObject> = msg_send![msg_send![class!(NSView), alloc], initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(14.0, 14.0))];
+            let _: () = msg_send![&*v, setWantsLayer: true];
+            let layer: Option<Retained<AnyObject>> = msg_send![&*v, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&*layer, setCornerRadius: 7.0f64];
+                let _: () = msg_send![&*layer, setBorderWidth: 1.0f64];
+            }
+            let wa: Retained<AnyObject> = msg_send![&*v, widthAnchor];
+            let ha: Retained<AnyObject> = msg_send![&*v, heightAnchor];
+            let wc: Retained<AnyObject> = msg_send![&*wa, constraintEqualToConstant: 14.0f64];
+            let hc: Retained<AnyObject> = msg_send![&*ha, constraintEqualToConstant: 14.0f64];
+            let _: () = msg_send![&*wc, setActive: true];
+            let _: () = msg_send![&*hc, setActive: true];
+            swatches.push(v);
+        }
+        paint_swatches(&swatches, theme);
+        let swatch_row = hstack(&swatches, 6.0);
+        SWATCH_VIEWS.with_borrow_mut(|s| *s = swatches);
+
+        let font: Retained<AnyObject> = msg_send![class!(NSTextField), textFieldWithString: &*str_(c.font.as_deref().unwrap_or(""))];
+        let _: () = msg_send![&*font, setPlaceholderString: &*str_("Menlo (or Maple Mono NF if installed)")];
+        let width: Retained<AnyObject> = msg_send![&*font, widthAnchor];
+        let min: Retained<AnyObject> = msg_send![&*width, constraintGreaterThanOrEqualToConstant: 230.0f64];
+        let _: () = msg_send![&*min, setActive: true];
+        let font = tagged(font, 1);
+
+        let size = format!("{}", c.font_size.unwrap_or(14.0));
+        let lh_idx = LINE_HEIGHTS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.parse::<f32>().unwrap_or(1.15) - c.line_height).abs();
+                let db = (b.parse::<f32>().unwrap_or(1.15) - c.line_height).abs();
+                da.total_cmp(&db)
+            })
+            .map_or(2, |(i, _)| i);
+        let pad_val = c.padding.unwrap_or(10.0);
+        let pad_idx = PADDINGS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.parse::<f32>().unwrap_or(10.0) - pad_val).abs();
+                let db = (b.parse::<f32>().unwrap_or(10.0) - pad_val).abs();
+                da.total_cmp(&db)
+            })
+            .map_or(2, |(i, _)| i);
+
+        let pct = (c.opacity * 100.0).round() as i32;
+        let slider: Retained<AnyObject> = msg_send![class!(NSSlider), sliderWithValue: pct as f64, minValue: 30.0f64, maxValue: 100.0f64, target: &*target, action: objc2::sel!(changed:)];
+        let _: () = msg_send![&*slider, setContinuous: false];
+        let sw: Retained<AnyObject> = msg_send![&*slider, widthAnchor];
+        let smin: Retained<AnyObject> = msg_send![&*sw, constraintGreaterThanOrEqualToConstant: 170.0f64];
+        let _: () = msg_send![&*smin, setActive: true];
+        let slider = tagged(slider, 7);
+        let pct_label = label(&format!("{pct}%"));
+        let pf: Retained<AnyObject> = msg_send![class!(NSFont), monospacedDigitSystemFontOfSize: 12.0f64, weight: 0.0f64];
+        let _: () = msg_send![&*pct_label, setFont: &*pf];
+        let pw: Retained<AnyObject> = msg_send![&*pct_label, widthAnchor];
+        let pmin: Retained<AnyObject> = msg_send![&*pw, constraintGreaterThanOrEqualToConstant: 40.0f64];
+        let _: () = msg_send![&*pmin, setActive: true];
+        let opacity_row = hstack(&[slider, pct_label.clone()], 8.0);
+        OPACITY_LABEL.with_borrow_mut(|l| *l = Some(pct_label));
+
+        let open: Retained<AnyObject> = msg_send![class!(NSButton), buttonWithTitle: &*str_("Open Config File…"), target: &*target, action: objc2::sel!(changed:)];
+        let empty = || -> Retained<AnyObject> { msg_send![class!(NSGridCell), emptyContentView] };
+        let rows: Vec<[Retained<AnyObject>; 2]> = vec![
+            [section("APPEARANCE"), empty()],
+            [label("Theme:"), popup(0, &["Lit (Deep Ink)", "Lit Paper", "Dark (Tokyo Night)", "Light (Tokyo Night)", "Match System"], theme)],
+            [empty(), swatch_row],
+            [section("TYPOGRAPHY"), empty()],
+            [label("Font:"), font],
+            [label("Size:"), popup(2, &SIZES, SIZES.iter().position(|s| *s == size).unwrap_or(4))],
+            [label("Line height:"), popup(3, &LINE_HEIGHTS, lh_idx)],
+            [section("WINDOW"), empty()],
+            [label("Padding:"), popup(4, &["4 pt", "8 pt", "10 pt", "12 pt", "16 pt", "20 pt"], pad_idx)],
+            [label("Opacity:"), opacity_row],
+            [empty(), check(8, "Blur behind the window", c.blur)],
+            [section("BEHAVIOUR"), empty()],
+            [label("Cursor:"), popup(5, &["Block", "Bar", "Underline"], c.cursor as usize)],
+            [empty(), check(6, "Blink cursor", c.cursor_blink)],
+            [empty(), check(9, "Ask before pasting several lines", c.paste_warning)],
+            [empty(), check(10, "Reopen tabs and splits at launch", c.restore)],
+            [empty(), check(11, "Show the hamster in the menu bar", c.tray)],
+            [empty(), tagged(open, 12)],
+        ];
         let row_arrays: Vec<Retained<AnyObject>> = rows.iter().map(|r| array(r)).collect();
         let grid: Retained<AnyObject> = msg_send![class!(NSGridView), gridViewWithViews: &*array(&row_arrays)];
-        let _: () = msg_send![&*grid, setRowSpacing: 10.0f64];
+        let _: () = msg_send![&*grid, setRowSpacing: 9.0f64];
         let _: () = msg_send![&*grid, setColumnSpacing: 12.0f64];
         let first: Retained<AnyObject> = msg_send![&*grid, columnAtIndex: 0isize];
         let _: () = msg_send![&*first, setXPlacement: 3isize]; // NSGridCellPlacementTrailing
         let fit: NSSize = msg_send![&*grid, fittingSize];
-        let (w, h) = (fit.width.max(360.0), fit.height);
+        let (w, h) = (fit.width.max(400.0), fit.height);
         let _: () = msg_send![&*grid, setFrame: NSRect::new(NSPoint::new(24.0, 20.0), NSSize::new(w, h))];
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w + 48.0, h + 40.0));
         // Titled | closable; buffered backing.
@@ -612,11 +758,16 @@ fn setting_changed(control: &AnyObject) {
         let tag: isize = msg_send![control, tag];
         let tag = tag - 1;
         let value = match tag {
-            0 | 2 | 3 => {
+            0 | 2 | 3 | 4 | 5 => {
                 let i: isize = msg_send![control, indexOfSelectedItem];
+                if tag == 0 {
+                    SWATCH_VIEWS.with_borrow(|sw| paint_swatches(sw, i.max(0) as usize));
+                }
                 let list: &[&str] = match tag {
                     0 => &THEMES,
                     2 => &SIZES,
+                    3 => &LINE_HEIGHTS,
+                    4 => &PADDINGS,
                     _ => &CURSORS,
                 };
                 list.get(i as usize).unwrap_or(&list[0]).to_string()
@@ -625,11 +776,17 @@ fn setting_changed(control: &AnyObject) {
                 let s: Retained<NSString> = msg_send![control, stringValue];
                 s.to_string().trim().to_string()
             }
-            5 => {
+            7 => {
                 let v: f64 = msg_send![control, doubleValue];
+                let pct = v.round() as i32;
+                OPACITY_LABEL.with_borrow(|l| {
+                    if let Some(l) = l {
+                        let _: () = msg_send![&**l, setStringValue: &*NSString::from_str(&format!("{pct}%"))];
+                    }
+                });
                 format!("{:.2}", v / 100.0)
             }
-            10 => {
+            12 => {
                 if let Some(p) = crate::config::file() {
                     let _ = std::process::Command::new("open").arg("-t").arg(p).spawn();
                 }

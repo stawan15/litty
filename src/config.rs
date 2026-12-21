@@ -1,8 +1,9 @@
 //! Optional settings from `$XDG_CONFIG_HOME/litty/config` (default `~/.config/litty/config`).
 //! litty works without the file; every line is `key = value`, `#` starts a comment:
 //!
-//!   theme = dark | light | lit | auto    (auto follows the system appearance at startup)
+//!   theme = lit | lit-light | dark | light | auto   (auto follows system appearance using lit / lit-light)
 //!   font-size = 14                 (points)
+//!   line-height = 1.15             (multiplier, 1.0 .. 1.8)
 //!   cursor = block | bar | underline
 //!   cursor-blink = true | false
 //!   tray = true | false            (macOS menu-bar hamster)
@@ -30,6 +31,8 @@ pub struct Config {
     pub lit: bool,
     /// Points; when set it wins over the zoom remembered from the last session.
     pub font_size: Option<f32>,
+    /// Line-height multiplier (1.0 ..= 1.8); extra leading is centered around each glyph.
+    pub line_height: f32,
     /// 0 block, 1 underline, 2 bar.
     pub cursor: u8,
     pub cursor_blink: bool,
@@ -74,8 +77,9 @@ pub const ACTIONS: &[&str] = &[
 
 const DEFAULT: Config = Config {
     light: false,
-    lit: false,
+    lit: true,
     font_size: None,
+    line_height: 1.15,
     cursor: 0,
     cursor_blink: false,
     tray: true,
@@ -158,12 +162,23 @@ pub fn parse(text: &str) -> Config {
         let (key, value) = (key.trim(), value.trim().trim_matches('"'));
         match key {
             "theme" => {
-                c.lit = value == "lit";
-                c.light = value == "light" || (value == "auto" && !system_is_dark());
+                match value {
+                    "lit-light" | "lit-paper" => (c.lit, c.light) = (true, true),
+                    "lit" => (c.lit, c.light) = (true, false),
+                    "light" => (c.lit, c.light) = (false, true),
+                    "dark" => (c.lit, c.light) = (false, false),
+                    "auto" => (c.lit, c.light) = (true, !system_is_dark()),
+                    _ => {}
+                }
             }
             "font-size" => {
                 if let Ok(pt) = value.parse::<f32>() {
                     c.font_size = Some(pt.clamp(6.0, 48.0));
+                }
+            }
+            "line-height" => {
+                if let Ok(lh) = value.parse::<f32>() {
+                    c.line_height = lh.clamp(1.0, 1.8);
                 }
             }
             "cursor" => c.cursor = match value {
@@ -298,12 +313,16 @@ mod tests {
 
     #[test]
     fn parses_known_keys_and_ignores_the_rest() {
-        let c = parse("# comment\ntheme = light\nfont-size = 16 # points\ncursor = \"bar\"\ncursor-blink = true\ntray = false\nunknown = 1\nnonsense\n");
-        assert!(c.light && c.font_size == Some(16.0) && c.cursor == 2 && c.cursor_blink && !c.tray);
-        let c = parse("font-size = 400\ntheme = dark");
-        assert!(!c.light && !c.lit && c.font_size == Some(48.0));
+        let c = parse("# comment\ntheme = light\nfont-size = 16 # points\nline-height = 1.25\ncursor = \"bar\"\ncursor-blink = true\ntray = false\nunknown = 1\nnonsense\n");
+        assert!(!c.lit && c.light && c.font_size == Some(16.0) && (c.line_height - 1.25).abs() < 0.001 && c.cursor == 2 && c.cursor_blink && !c.tray);
+        let c = parse("font-size = 400\nline-height = 0.5\ntheme = dark");
+        assert!(!c.light && !c.lit && c.font_size == Some(48.0) && (c.line_height - 1.0).abs() < 0.001);
         let c = parse("theme = lit");
         assert!(c.lit && !c.light);
+        let c = parse("theme = lit-light");
+        assert!(c.lit && c.light);
+        let c = parse("");
+        assert!(c.lit && !c.light && (c.line_height - 1.15).abs() < 0.001);
     }
 
     #[test]

@@ -5,11 +5,10 @@ use crate::grid::{BOLD, Cell, CursorShape, Grid, ITALIC, Mark, UL_SHIFT, UL_STYL
 use crate::theme::theme;
 
 /// How much of its text colour an unfocused pane keeps (the rest is blended toward the background).
-const UNFOCUSED_PCT: u32 = 80;
-// Tab bar.
-
-
-
+const UNFOCUSED_PCT: u32 = 74;
+/// Overlay drop-shadow spread and vertical offset, scaled by `Renderer::unit()`.
+const SHADOW_SPREAD: usize = 5;
+const SHADOW_DY: usize = 2;
 
 fn failed(m: &Mark) -> bool {
     m.end.is_some() && m.exit != Some(0)
@@ -25,7 +24,7 @@ fn badge(m: &Mark) -> Option<String> {
     if secs >= 0.5 {
         parts.push(if secs < 60.0 { format!("{secs:.1}s") } else { format!("{}m{:02}s", secs as u32 / 60, secs as u32 % 60) });
     }
-    (!parts.is_empty()).then(|| parts.join("  "))
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Command line shown in a Litty Rail hover card, stripped of control characters.
@@ -60,8 +59,6 @@ pub struct PaneView<'a> {
     pub notice: Option<&'a str>,
     /// This pane is being recorded (tints the notice border for the Lit Pulse).
     pub recording: bool,
-    /// Draw the subtle accent glint on the focused pane in a split layout.
-    pub focus_frame: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -90,18 +87,21 @@ pub struct RailTip {
     pub line: u64,
 }
 
-/// Everything outside the panes: dividers, rail, tab bar and transient overlays.
+/// Everything outside the panes: dividers, rail, tab bar, pulse strip and transient overlays.
 pub struct Chrome<'a> {
     pub dividers: &'a [Rect],
     pub rail: Option<&'a Grid>,
+    pub rail_hover: bool,
     pub tabs: &'a [String],
     pub statuses: &'a [TabStatus],
     pub active: usize,
+    /// Status of the active tab (drives the quiet top-edge Lit Pulse strip when `bar_h == 0`).
+    pub active_status: TabStatus,
     pub tab_hover: TabHit,
     pub rail_tip: Option<&'a RailTip>,
     /// Soft half of the recording pulse (driven by the window blink timer only while recording).
     pub pulse: bool,
-    /// Bounds of the focused pane when splits are visible, for the divider glint.
+    /// Bounds of the focused pane when splits are visible, for the divider tint.
     pub focused: Option<Rect>,
 }
 
@@ -338,6 +338,42 @@ impl Renderer {
         (self.pad / 10).max(1)
     }
 
+    /// Asymmetric horizontal padding `(left, right)`: extra room on the left for command-block
+    /// gutter markers and on the right for the Litty Rail.
+    pub fn pad_x(&self) -> (usize, usize) {
+        if self.pad == 0 {
+            return (0, 0);
+        }
+        let u = self.unit();
+        let left = (self.pad * 12 / 10).max(self.pad + 2 * u);
+        let right = (self.pad * 14 / 10).max(self.pad + 4 * u);
+        (left, right)
+    }
+
+    /// Whether pixel `x` sits inside the Litty Rail hit zone on the right edge.
+    pub fn rail_zone(&self, x: f64) -> bool {
+        let (_, pr) = self.pad_x();
+        pr > 0 && self.w >= pr && x >= (self.w - pr) as f64
+    }
+
+    /// `(x, width)` of the Litty Rail track inside the right gutter.
+    fn rail_geom(&self, hover: bool) -> Option<(usize, usize)> {
+        let (_, pr) = self.pad_x();
+        let u = self.unit();
+        let rw = if hover { 5 * u } else { 3 * u };
+        if self.w < pr || pr < rw {
+            return None;
+        }
+        let rx = self.w - pr + (pr - rw) / 2;
+        Some((rx, rw))
+    }
+
+    /// Left pixel of the command-block gutter strip for a pane starting at `ox`.
+    fn gutter_left(&self, ox: usize) -> usize {
+        let u = self.unit();
+        if ox >= 4 * u { ox - 3 * u } else { ox }
+    }
+
     pub fn resize(&mut self, w: usize, h: usize) {
         self.w = w;
         self.h = h;
@@ -363,10 +399,11 @@ impl Renderer {
 
     /// The area panes are laid out in: the window minus padding and the tab bar.
     pub fn area(&self) -> Rect {
+        let (pl, pr) = self.pad_x();
         Rect {
-            x: self.pad,
+            x: pl,
             y: self.pad + self.bar_h,
-            w: self.w.saturating_sub(2 * self.pad),
+            w: self.w.saturating_sub(pl + pr),
             h: self.h.saturating_sub(2 * self.pad + self.bar_h),
         }
     }
@@ -451,18 +488,23 @@ impl Renderer {
                 {
                     g.dirty[row - shift] = true;
                 }
-                // Overlays drawn over the grid were shifted with the pixels; repaint their old rows.
+                // Overlays drawn over the grid were shifted with the pixels; repaint their old rows
+                // (including rounded-card drop shadows so scrolling leaves zero residue).
                 let ch = self.fonts.cell_h.max(1);
-                if view.find.is_some() {
-                    let bar_h = self.fonts.cell_h + 4 * self.unit();
-                    let r1 = bar_h.div_ceil(ch).min(g.rows);
-                    Self::mark_overlay_rows(g, shift, 0, r1);
+                let u = self.unit();
+                let shadow = SHADOW_SPREAD * u + SHADOW_DY * u;
+                if let Some(q) = view.find {
+                    let (_, by, _, bh) = self.find_bar_box(g, q, view.rect);
+                    let top = by.saturating_sub(view.rect.y + SHADOW_SPREAD * u);
+                    let r0 = top / ch;
+                    let r1 = (by + bh + shadow).saturating_sub(view.rect.y).div_ceil(ch).min(g.rows);
+                    Self::mark_overlay_rows(g, shift, r0, r1);
                 }
                 if let Some(n) = view.notice {
                     let (_, by, _, bh) = self.notice_box(n, view.rect);
-                    let top = by.saturating_sub(view.rect.y);
+                    let top = by.saturating_sub(view.rect.y + SHADOW_SPREAD * u);
                     let r0 = top / ch;
-                    let r1 = ((top + bh).div_ceil(ch)).min(g.rows);
+                    let r1 = (by + bh + shadow).saturating_sub(view.rect.y).div_ceil(ch).min(g.rows);
                     Self::mark_overlay_rows(g, shift, r0, r1);
                 }
             }
@@ -489,7 +531,8 @@ impl Renderer {
         let images = !g.graphics.placements.is_empty();
         let mut drawn = vec![false; if images { g.rows } else { 0 }];
         let (cw_px, ch_px) = (self.fonts.cell_w, self.fonts.cell_h);
-        let (pane_x0, pane_x1) = (view.rect.x.min(self.w), (view.rect.x + g.cols * cw_px).min(self.w));
+        let pane_x0 = self.gutter_left(view.rect.x).min(self.w);
+        let pane_x1 = (view.rect.x + g.cols * cw_px).min(self.w);
         for y in 0..g.rows {
             if std::mem::take(&mut g.dirty[y]) {
                 #[cfg(test)]
@@ -515,7 +558,7 @@ impl Renderer {
         if images {
             self.draw_images(g, view.rect, &drawn);
         }
-        // Progress a program reports (OSC 9;4): a thin bar along the top of the pane.
+        // Progress a program reports (OSC 9;4): a thin rounded bar along the top of the pane.
         if let Some((state, pct)) = g.progress {
             let (color, pct) = match state {
                 2 => (theme().fail_text, if pct == 0 { 100 } else { pct }),
@@ -524,7 +567,8 @@ impl Renderer {
                 _ => (theme().accent, pct),
             };
             let w = g.cols * self.fonts.cell_w * pct as usize / 100;
-            self.fill(view.rect.x, view.rect.y, w, 2 * self.unit(), color);
+            let u = self.unit();
+            self.fill_rounded_rect(view.rect.x, view.rect.y, w, 2 * u, u, color, 255);
         }
         g.drawn_cursor_row = g.cy;
         g.drawn_cursor = cursor;
@@ -534,18 +578,12 @@ impl Renderer {
         if let Some(n) = view.notice {
             self.draw_notice(n, view.rect, view.recording);
         }
-        // Focused-pane identity in splits: a small accent glint on the top-left edge.
-        if view.focused && view.focus_frame {
-            let u = self.unit().max(1);
-            let w = (10 * self.fonts.cell_w).min(view.rect.w);
-            self.fill(view.rect.x, view.rect.y, w, u, theme().accent);
-        }
     }
 
-    /// Move the pane's cell area up by `shift` text rows (whole-screen scroll in the grid).
+    /// Move the pane's cell area (plus its left-gutter markers) up by `shift` text rows.
     fn shift_pane_up(&mut self, g: &Grid, rect: Rect, shift: usize) {
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
-        let x0 = rect.x.min(self.w);
+        let x0 = self.gutter_left(rect.x).min(self.w);
         let x1 = (rect.x + g.cols * cw).min(self.w);
         let y0 = rect.y.min(self.h);
         let y1 = (rect.y + g.rows * ch).min(self.h);
@@ -615,17 +653,18 @@ impl Renderer {
         }
     }
 
-    /// Everything outside the panes: dividers, the Litty Rail, the tab bar and overlays.
+    /// Everything outside the panes: dividers, the Litty Rail, the tab bar, pulse strip and overlays.
     pub fn draw_chrome(&mut self, c: &Chrome) {
         let u = self.unit();
         for d in c.dividers {
             let (w, h) = (d.w.min(u), d.h.min(u));
             let (x, y) = (d.x + (d.w - w) / 2, d.y + (d.h - h) / 2);
-            // The rect is a gap between panes: draw a hairline through its middle along its length.
+            // The rect is a gap between panes: draw a calm hairline through its middle.
             if d.w < d.h { self.fill(x, d.y, w, d.h, theme().divider) } else { self.fill(d.x, y, d.w, h, theme().divider) }
         }
-        // Litty identity: the divider segments touching the focused pane glow with the accent.
+        // Restrained focus cue: divider segments touching the focused pane carry a muted accent tint.
         if let Some(f) = c.focused {
+            let focus_line = mix_color(theme().accent, theme().divider, 50);
             for d in c.dividers {
                 let (w, h) = (d.w.min(u), d.h.min(u));
                 let (x, y) = (d.x + (d.w - w) / 2, d.y + (d.h - h) / 2);
@@ -634,24 +673,44 @@ impl Renderer {
                         let y0 = d.y.max(f.y);
                         let y1 = (d.y + d.h).min(f.y + f.h);
                         if y1 > y0 {
-                            self.fill(x, y0, w, y1 - y0, theme().accent);
+                            self.fill(x, y0, w, y1 - y0, focus_line);
                         }
                     }
                 } else if f.y + f.h == d.y || f.y == d.y + d.h {
                     let x0 = d.x.max(f.x);
                     let x1 = (d.x + d.w).min(f.x + f.w);
                     if x1 > x0 {
-                        self.fill(x0, y, x1 - x0, h, theme().accent);
+                        self.fill(x0, y, x1 - x0, h, focus_line);
                     }
                 }
             }
         }
         if let Some(g) = c.rail {
-            self.draw_rail(g, c.rail_tip);
+            self.draw_rail(g, c.rail_hover, c.rail_tip);
         }
         if self.bar_h > 0 {
             self.draw_tabs(c.tabs, c.statuses, c.active, c.tab_hover, c.pulse);
+        } else {
+            self.draw_pulse_strip(c.active_status, c.pulse);
         }
+    }
+
+    /// Quiet 2u Lit Pulse strip along the top edge of the viewport when native/single-tab chrome
+    /// hides the custom tab bar. Immune to AppKit's selected-tab colour override.
+    fn draw_pulse_strip(&mut self, status: TabStatus, pulse: bool) {
+        let u = self.unit();
+        let h = (2 * u).min(self.pad).min(self.h);
+        if h == 0 || self.w == 0 {
+            return;
+        }
+        let color = match status {
+            TabStatus::Running => theme().tab_running,
+            TabStatus::Failed => theme().tab_failed,
+            TabStatus::Recording if pulse => theme().tab_recording,
+            TabStatus::Recording => mix_color(theme().tab_recording, def_bg(), 40),
+            TabStatus::Idle => def_bg(),
+        };
+        self.fill(0, 0, self.w, h, color);
     }
 
     fn draw_row(&mut self, g: &Grid, y: usize, view: &PaneView) {
@@ -668,7 +727,32 @@ impl Renderer {
         let matches = g.row_matches(id);
         let current = g.matches.get(g.cur_match).copied();
         let mark = g.mark_at(id);
-        let tint = mark.is_some_and(|m| failed(m) && id >= m.out.unwrap_or(m.start));
+        let is_running = mark.is_some_and(|m| m.end.is_none() && m.out.is_some());
+        let is_failed = mark.is_some_and(failed);
+        let tint = is_failed && mark.is_some_and(|m| id >= m.out.unwrap_or(m.start));
+        // Clear and paint the quiet left-gutter command-block indicator strictly inside left margin.
+        let u = self.unit();
+        let gx = self.gutter_left(ox);
+        let pane_bg = if focused { def_bg() } else { theme().unfocused_bg };
+        if gx < ox {
+            self.fill(gx, oy, ox - gx, ch, def_bg());
+            let gw = (2 * u).min(ox - gx);
+            if is_failed && mark.is_some_and(|m| id >= m.start) {
+                let top_inset = if mark.is_some_and(|m| m.start == id) { 2 * u } else { 0 };
+                let bot_inset = if mark.is_some_and(|m| m.end == Some(id + 1)) { 2 * u } else { 0 };
+                let gh = ch.saturating_sub(top_inset + bot_inset);
+                if gh > 0 {
+                    self.fill(gx, oy + top_inset, gw, gh, theme().tab_failed);
+                }
+            } else if is_running && mark.is_some_and(|m| id >= m.start) {
+                let top_inset = if mark.is_some_and(|m| m.start == id) { 2 * u } else { 0 };
+                self.fill(gx, oy + top_inset, gw, ch.saturating_sub(top_inset), theme().tab_running);
+            } else if mark.is_some_and(|m| m.start == id) {
+                let th = (ch / 2).max(2 * u);
+                let ty = oy + (ch - th) / 2;
+                self.fill_rounded_rect(gx, ty, gw, th, u, theme().gutter_dim, 255);
+            }
+        }
         let colors = |x: usize, c: &Cell| {
             let mut fg = c.fg;
             // Bold text uses the bright variant of the 8 base colours.
@@ -677,7 +761,13 @@ impl Renderer {
                     fg = ansi()[i + 8];
                 }
             }
-            let mut bg = if tint && c.bg == def_bg() { theme().fail_tint } else { c.bg };
+            let mut bg = if tint && c.bg == def_bg() {
+                theme().fail_tint
+            } else if !focused && c.bg == def_bg() {
+                pane_bg
+            } else {
+                c.bg
+            };
             if let Some(m) = matches.iter().find(|m| x >= m.1 && x < m.1 + m.2) {
                 (fg, bg) = if Some(*m) == current { (def_bg(), theme().cur_match_bg) } else { (fg, theme().match_bg) };
             }
@@ -689,7 +779,7 @@ impl Renderer {
                 (fg, bg)
             };
             let (fg, bg) = if g.reverse_screen { (bg, fg) } else { (fg, bg) };
-            // Unfocused panes are dimmed.
+            // Unfocused panes are softly dimmed while keeping text crisp.
             if focused { (fg, bg) } else { (mix_color(fg, bg, UNFOCUSED_PCT), bg) }
         };
         let thick = (ch / 16).clamp(1, 3);
@@ -759,8 +849,8 @@ impl Renderer {
         if cursor_row {
             let (cx0, u) = (ox + cursor_x * cw, self.unit());
             if !focused {
-                // Hollow block so an inactive pane still shows where its cursor is.
-                let cell_fg = mix_color(line[cursor_x].fg, def_bg(), UNFOCUSED_PCT);
+                // Soft hollow block so an inactive pane still shows where its cursor is without shouting.
+                let cell_fg = mix_color(line[cursor_x].fg, pane_bg, 60);
                 self.fill(cx0, oy, cw, u, cell_fg);
                 self.fill(cx0, oy + ch - u, cw, u, cell_fg);
                 self.fill(cx0, oy, u, ch, cell_fg);
@@ -773,12 +863,22 @@ impl Renderer {
                 }
             }
         }
-        // Exit status / duration on the command line, if there is room.
+        // Exit status / duration rendered as a quiet rounded pill chip on the command line.
         if let Some(text) = mark.filter(|m| m.out.is_some_and(|o| o == id + 1)).and_then(badge) {
             let n = text.chars().count();
-            if n + 2 <= line.len() && line[line.len() - n - 2..].iter().all(|c| c.ch == ' ' && c.bg == def_bg()) {
-                let color = if mark.is_some_and(failed) { theme().fail_text } else { theme().badge_ok };
-                self.text(&text, ox + (line.len() - n - 1) * cw, oy, color);
+            let chip_px = n * cw + 6 * u;
+            let row_w = line.len() * cw;
+            if n + 3 <= line.len() && line[line.len() - n - 3..].iter().all(|c| c.ch == ' ' && c.bg == def_bg()) {
+                let is_fail = mark.is_some_and(failed);
+                let color = if is_fail { theme().fail_text } else { theme().badge_ok };
+                let chip_bg = if is_fail { mix_color(theme().fail_tint, theme().panel_bg, 65) } else { theme().panel_bg };
+                let chip_h = ch.saturating_sub(2 * u).max(ch / 2);
+                let chip_y = oy + (ch - chip_h) / 2;
+                let chip_x = ox + row_w.saturating_sub(chip_px + 2 * u);
+                let r = (chip_h / 2).min(4 * u);
+                self.fill_rounded_rect(chip_x, chip_y, chip_px, chip_h, r, chip_bg, 255);
+                self.stroke_rounded_rect(chip_x, chip_y, chip_px, chip_h, r, 1, theme().panel_border, if is_fail { 180 } else { 140 });
+                self.text(&text, chip_x + 3 * u, oy, color);
             }
         }
         self.tmp = tmp;
@@ -791,8 +891,7 @@ impl Renderer {
     /// Find the command mark under the pointer on the Litty Rail, for its hover card.
     pub fn rail_tip(&self, g: &Grid, cursor: (f64, f64)) -> Option<RailTip> {
         let u = self.unit();
-        let rw = 4 * u;
-        if self.w < self.pad + rw || cursor.0 < self.w.saturating_sub(self.pad) as f64 {
+        if !self.rail_zone(cursor.0) || self.rail_geom(false).is_none() {
             return None;
         }
         let (y0, y1) = (self.pad + self.bar_h, self.h.saturating_sub(self.pad));
@@ -830,22 +929,19 @@ impl Renderer {
     }
 
     /// Right rail: scroll position over the whole history, failed/running command ticks,
-    /// find matches and the Litty Rail hover card.
-    fn draw_rail(&mut self, g: &Grid, tip: Option<&RailTip>) {
-        let u = self.unit();
-        let rw = 4 * u;
-        if self.w < self.pad + rw {
-            return;
-        }
-        let rx = self.w - self.pad + self.pad.saturating_sub(rw) / 2;
+    /// find matches and the rounded Litty Rail hover card.
+    fn draw_rail(&mut self, g: &Grid, hover: bool, tip: Option<&RailTip>) {
+        // Snapshot the widest (hover) rail bounds so narrowing on leave clears cleanly.
+        let Some((hx, hw)) = self.rail_geom(true) else { return };
         let (y0, y1) = (self.bar_h.min(self.h), self.h);
-        let x1 = (rx + rw).min(self.w);
+        let x1 = (hx + hw).min(self.w);
         let mut backup = std::mem::take(&mut self.backup);
-        snapshot_rect(&self.fb, self.w, rx, y0, x1, y1, &mut backup);
+        snapshot_rect(&self.fb, self.w, hx, y0, x1, y1, &mut backup);
         self.muted_marks = true;
-        self.draw_rail_inner(g);
+        self.fill(hx, y0, x1 - hx, y1 - y0, def_bg());
+        self.draw_rail_inner(g, hover);
         self.muted_marks = false;
-        if !rect_matches(&self.fb, self.w, rx, y0, x1, y1, &backup) {
+        if !rect_matches(&self.fb, self.w, hx, y0, x1, y1, &backup) {
             self.mark(y0, y1);
         }
         self.backup = backup;
@@ -854,19 +950,14 @@ impl Renderer {
         }
     }
 
-    fn draw_rail_inner(&mut self, g: &Grid) {
+    fn draw_rail_inner(&mut self, g: &Grid, hover: bool) {
         let u = self.unit();
-        let rw = 4 * u;
-        if self.w < self.pad + rw {
-            return;
-        }
-        let rx = self.w - self.pad + self.pad.saturating_sub(rw) / 2;
+        let Some((rx, rw)) = self.rail_geom(hover) else { return };
         let (y0, y1) = (self.pad + self.bar_h, self.h.saturating_sub(self.pad));
         if y1 <= y0 {
             return;
         }
         let th = y1 - y0;
-        self.fill(rx, self.bar_h, rw, self.h - self.bar_h, def_bg());
         let hist = g.history_len();
         if hist == 0 {
             return;
@@ -874,35 +965,34 @@ impl Renderer {
         let total = hist + g.rows;
         let base = g.pushed.saturating_sub(hist as u64);
         let at = |line: u64| y0 + ((line.saturating_sub(base)) as usize * th / total).min(th - 1);
-        self.fill(rx, y0, rw, th, theme().rail_track);
+        let track_r = rw / 2;
+        self.fill_rounded_rect(rx, y0, rw, th, track_r, theme().rail_track, if hover { 255 } else { 190 });
         for m in g.marks.iter().filter(|m| failed(m)) {
             if m.start >= base && m.start < g.pushed + g.rows as u64 {
-                self.fill(rx, at(m.start), rw, (2 * u).min(th), theme().tab_failed);
+                self.fill_rounded_rect(rx, at(m.start), rw, (3 * u).min(th), u, theme().tab_failed, 255);
             }
         }
         for m in g.marks.iter().filter(|m| m.end.is_none() && m.out.is_some()) {
             let line = m.out.unwrap_or(m.start);
             if line >= base && line < g.pushed + g.rows as u64 {
-                self.fill(rx, at(line), rw, (3 * u).min(th), theme().tab_running);
+                self.fill_rounded_rect(rx, at(line), rw, (3 * u).min(th), u, theme().tab_running, 255);
             }
         }
         for &(id, ..) in g.matches.iter().filter(|m| m.0 + hist as u64 >= g.pushed) {
             self.fill(rx, at(id), rw, u, theme().match_tick);
         }
         let ty = y0 + (hist - g.scroll) * th / total;
-        let len = (g.rows * th / total).max(12 * u).min(th);
-        let color = if g.scroll > 0 { theme().accent } else { theme().rail_thumb };
-        // Thumb is drawn inset so ticks stay visible on both sides.
-        self.fill(rx + u, ty.min(y1 - len), rw - 2 * u, len, color);
+        let len = (g.rows * th / total).max(16 * u).min(th);
+        let color = if g.scroll > 0 || hover { theme().accent } else { theme().rail_thumb };
+        let inset = if hover { u / 2 } else { 0 };
+        let tw = rw.saturating_sub(2 * inset).max(1);
+        self.fill_rounded_rect(rx + inset, ty.min(y1 - len), tw, len, tw / 2, color, 255);
     }
 
     fn draw_rail_tip(&mut self, g: &Grid, tip: &RailTip) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
-        let rw = 4 * u;
-        if self.w < self.pad + rw {
-            return;
-        }
-        let rx = self.w - self.pad + self.pad.saturating_sub(rw) / 2;
+        let (pl, _) = self.pad_x();
+        let Some((rx, _)) = self.rail_geom(true) else { return };
         let (y0, y1) = (self.pad + self.bar_h, self.h.saturating_sub(self.pad));
         let hist = g.history_len();
         if hist == 0 || y1 <= y0 {
@@ -912,7 +1002,7 @@ impl Renderer {
         let th = y1 - y0;
         let base = g.pushed.saturating_sub(hist as u64);
         let anchor = y0 + ((tip.line.saturating_sub(base)) as usize * th / total).min(th - 1);
-        let max_chars = (rx.saturating_sub(self.pad + 8 * u) / cw).clamp(8, 56);
+        let max_chars = (rx.saturating_sub(pl + 16 * u) / cw).clamp(8, 56);
         self.tip_buf.clear();
         let count = tip.text.chars().count();
         if count <= max_chars {
@@ -921,20 +1011,25 @@ impl Renderer {
             self.tip_buf.extend(tip.text.chars().take(max_chars.saturating_sub(1)));
             self.tip_buf.push('…');
         }
-        let bw = self.tip_buf.chars().count() * cw + 8 * u;
-        let bh = ch + 4 * u;
-        let bx = rx.saturating_sub(bw + 2 * u).max(self.pad);
+        let bw = self.tip_buf.chars().count() * cw + 14 * u;
+        let bh = ch + 6 * u;
+        let bx = rx.saturating_sub(bw + 4 * u).max(pl);
         let by = anchor.saturating_sub(bh / 2).clamp(y0, y1.saturating_sub(bh).max(y0));
+        let r = 6 * u;
         self.clip = [0, 0, self.w, self.h];
-        self.fill(bx, by, bw, bh, tip.color);
-        self.fill(bx + u, by + u, bw.saturating_sub(2 * u), bh.saturating_sub(2 * u), theme().panel_bg);
+        self.draw_shadow(bx, by, bw, bh, r, SHADOW_SPREAD * u, SHADOW_DY * u);
+        self.fill_rounded_rect(bx, by, bw, bh, r, theme().panel_bg, 255);
+        self.stroke_rounded_rect(bx, by, bw, bh, r, 1, theme().panel_border, 220);
+        // Thin left status stripe instead of a loud 4-sided coloured border.
+        let bar_h = bh.saturating_sub(8 * u).max(2 * u);
+        self.fill_rounded_rect(bx + 3 * u, by + (bh - bar_h) / 2, 2 * u, bar_h, u, tip.color, 255);
         let label = std::mem::take(&mut self.tip_buf);
-        self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
+        self.text(&label, bx + 9 * u, by + 3 * u, theme().fg);
         self.tip_buf = label;
     }
 
     pub fn tab_bar_height(&self) -> usize {
-        self.fonts.cell_h + 6 * self.unit()
+        self.fonts.cell_h + 10 * self.unit()
     }
 
     /// Width of each tab and of the "+" button that follows the last tab.
@@ -1000,12 +1095,14 @@ impl Renderer {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
         let (tw, plus) = self.tab_widths(titles.len());
         self.fill(0, 0, self.w, self.bar_h, theme().bar_bg);
-        let ty = (self.bar_h - ch) / 2;
-        // Hover feedback: a subtle tint toward the foreground for inactive tabs and controls.
-        let hover_bg = mix_color(theme().bar_bg, theme().fg, 88);
+        // Subtle hairline separating the tab bar from the canvas.
+        self.fill(0, self.bar_h.saturating_sub(u), self.w, u, theme().divider);
+        let hover_bg = mix_color(theme().bar_bg, theme().fg, 91);
+        let dot_d = (4 * u).clamp(4, 10);
         for (i, title) in titles.iter().enumerate() {
             let x = i * tw;
             let on = i == active;
+            let tab_hovered = hover == TabHit::Tab(i);
             let close_hover = hover == TabHit::Close(i);
             let status = statuses.get(i).copied().unwrap_or_default();
             let status_color = match status {
@@ -1014,75 +1111,129 @@ impl Renderer {
                 TabStatus::Recording => Some(theme().tab_recording),
                 TabStatus::Idle => None,
             };
-            // Lit Pulse: recording gently breathes; running/failed stay bright and steady.
             let dimmed = status == TabStatus::Recording && !pulse;
-            let line_color = match status_color {
-                Some(c) if dimmed => mix_color(c, theme().bar_bg, 45),
-                Some(c) => c,
-                None => theme().accent,
-            };
+            let ty = (self.bar_h - ch) / 2 + if on { u } else { 0 };
             if on {
-                self.fill(x, 0, tw, self.bar_h, def_bg());
-                self.fill(x, 0, tw, 2 * u, line_color);
-            } else {
-                if hover == TabHit::Tab(i) || close_hover {
-                    self.fill(x, 0, tw, self.bar_h, hover_bg);
-                }
-                if status != TabStatus::Idle {
-                    // Inactive status tabs keep a slim top line so states stay visible at a glance.
-                    self.fill(x, 0, tw, 2 * u, line_color);
-                }
+                // Rounded-top active pill that merges cleanly into the terminal canvas below.
+                let (px, py, pw, ph) = (x + 2 * u, 3 * u, tw.saturating_sub(4 * u), self.bar_h.saturating_sub(3 * u));
+                self.fill_rounded_top_rect(px, py, pw, ph, 5 * u, def_bg());
+                self.stroke_rounded_top_rect(px, py, pw, ph, 5 * u, u.min(1), theme().panel_border, 200);
+            } else if tab_hovered || close_hover {
+                self.fill_rounded_rect(x + 2 * u, 4 * u, tw.saturating_sub(4 * u), self.bar_h.saturating_sub(8 * u), 5 * u, hover_bg, 255);
+            } else if i + 1 < titles.len() && i + 1 != active {
+                // Calm half-height separator between adjacent inactive tabs.
+                let sh = self.bar_h.saturating_sub(14 * u).max(ch / 2);
+                self.fill(x + tw.saturating_sub(u), (self.bar_h - sh) / 2, u, sh, theme().divider);
             }
-            let room = (tw / cw).saturating_sub(5).max(1);
+            let text_left = if let Some(c) = status_color {
+                let dc = if dimmed { mix_color(c, if on { def_bg() } else { theme().bar_bg }, 40) } else { c };
+                let dx = x + cw + 2 * u;
+                let dy = ty + (ch.saturating_sub(dot_d)) / 2;
+                self.fill_rounded_rect(dx, dy, dot_d, dot_d, dot_d / 2, dc, 255);
+                dx + dot_d + 4 * u
+            } else {
+                x + cw + 3 * u
+            };
+            let show_close = on || tab_hovered || close_hover;
+            let right_reserve = if show_close { 2 * cw + 2 * u } else { cw };
+            let room = tw.saturating_sub((text_left - x) + right_reserve) / cw.max(1);
+            let room = room.max(1);
             let label: String = if title.chars().count() > room {
                 title.chars().take(room - 1).chain(['…']).collect()
             } else {
                 title.clone()
             };
-            let color = match status_color {
-                Some(c) if dimmed => mix_color(c, theme().bar_bg, 55),
-                Some(c) => c,
-                None if on => theme().tab_text_active,
-                None => theme().tab_text,
-            };
-            self.text(&label, x + 2 * cw, ty, color);
-            // The close button is visible on the active tab too, and turns red under the pointer.
-            let close_color = if close_hover {
-                theme().tab_failed
-            } else if on {
-                theme().tab_text_active
-            } else {
-                theme().tab_text
-            };
-            self.text("×", x + tw.saturating_sub(2 * cw), ty, close_color);
+            let text_color = if on { theme().tab_text_active } else { theme().tab_text };
+            self.text(&label, text_left, ty, text_color);
+            if show_close {
+                let close_color = if close_hover {
+                    theme().tab_failed
+                } else if on {
+                    theme().tab_text
+                } else {
+                    mix_color(theme().tab_text, theme().bar_bg, 80)
+                };
+                self.text("×", x + tw.saturating_sub(2 * cw + u), ty, close_color);
+            }
         }
         let px = titles.len() * tw;
         let new_hover = hover == TabHit::New;
         if new_hover && px < self.w {
-            self.fill(px, 0, plus.min(self.w - px), self.bar_h, hover_bg);
+            let pw = plus.min(self.w - px).saturating_sub(6 * u);
+            self.fill_rounded_rect(px + 3 * u, 4 * u, pw, self.bar_h.saturating_sub(8 * u), 5 * u, hover_bg, 255);
         }
         let plus_color = if new_hover { theme().tab_text_active } else { theme().tab_text };
+        let ty = (self.bar_h - ch) / 2;
         self.text("+", px + (plus.saturating_sub(cw)) / 2, ty, plus_color);
     }
 
-    fn draw_find_bar(&mut self, g: &Grid, query: &str, rect: Rect) {
+    /// Bounds `(x, y, w, h)` of the inset rounded find bar, with room for its shadow inside the grid.
+    fn find_bar_box(&self, g: &Grid, query: &str, rect: Rect) -> (usize, usize, usize, usize) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
+        let pad_s = SHADOW_SPREAD * u;
+        let grid_w = rect.w / cw * cw;
         let status = if g.matches.is_empty() {
             if query.is_empty() { String::new() } else { "no matches".into() }
         } else {
             format!("{}/{}", g.cur_match + 1, g.matches.len())
         };
-        let label = format!("find: {query}|  {status}");
-        let (bw, bh) = (label.chars().count() * cw + 8 * u, ch + 4 * u);
-        let bx = (rect.x + rect.w / cw * cw).saturating_sub(2 * u + bw).max(rect.x);
-        let by = rect.y;
-        let (x0, y0, x1, y1) = (bx.min(self.w), by.min(self.h), (bx + bw).min(self.w), (by + bh).min(self.h));
+        let icon_w = cw + 4 * u;
+        let gap = if status.is_empty() { 0 } else { 8 * u };
+        let content_w = icon_w + query.chars().count() * cw + 3 * u + gap + status.chars().count() * cw;
+        let max_w = grid_w.saturating_sub(2 * pad_s);
+        let bw = (content_w + 12 * u).min(max_w).max((icon_w + 12 * u).min(max_w));
+        let bh = ch + 6 * u;
+        let right = rect.x + grid_w;
+        let bx = right.saturating_sub(pad_s + bw).max(rect.x);
+        let by = rect.y + pad_s.min(rect.h.saturating_sub(bh));
+        (bx, by, bw, bh)
+    }
+
+    fn draw_find_bar(&mut self, g: &Grid, query: &str, rect: Rect) {
+        let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
+        let (status, no_hit) = if g.matches.is_empty() {
+            if query.is_empty() { (String::new(), false) } else { ("no matches".into(), true) }
+        } else {
+            (format!("{}/{}", g.cur_match + 1, g.matches.len()), false)
+        };
+        let (bx, by, bw, bh) = self.find_bar_box(g, query, rect);
+        let pad_s = SHADOW_SPREAD * u;
+        let pad_b = pad_s + SHADOW_DY * u;
+        let (x0, y0, x1, y1) = (
+            bx.saturating_sub(pad_s).min(self.w),
+            by.saturating_sub(pad_s).min(self.h),
+            (bx + bw + pad_s).min(self.w),
+            (by + bh + pad_b).min(self.h),
+        );
         let mut backup = std::mem::take(&mut self.backup);
         snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
         self.muted_marks = true;
-        self.fill(bx, by, bw, bh, theme().accent);
-        self.fill(bx + u, by + u, bw - 2 * u, bh - 2 * u, theme().panel_bg);
-        self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
+        let r = 6 * u;
+        self.draw_shadow(bx, by, bw, bh, r, pad_s, SHADOW_DY * u);
+        self.fill_rounded_rect(bx, by, bw, bh, r, theme().panel_bg, 255);
+        self.stroke_rounded_rect(bx, by, bw, bh, r, 1, theme().panel_border, 220);
+        // Geometric search magnifier icon (no font-glyph fallback risk).
+        let icx = bx + 6 * u + cw / 2;
+        let icy = by + bh / 2;
+        let ir = (cw * 2 / 5).max(3);
+        let icon_color = if query.is_empty() { theme().tab_text } else { theme().accent };
+        self.stroke_rounded_rect(icx.saturating_sub(ir + u / 2), icy.saturating_sub(ir + u / 2), ir * 2, ir * 2, ir, 1, icon_color, 255);
+        for d in 0..=ir.saturating_sub(1).max(2) {
+            self.blend_px(icx + ir / 2 + d, icy + ir / 2 + d, icon_color, 255);
+        }
+        let tx = bx + 6 * u + cw + 4 * u;
+        let ty = by + 3 * u;
+        self.text(query, tx, ty, theme().fg);
+        // Real thin accent bar cursor instead of a literal '|' character.
+        let cur_x = tx + query.chars().count() * cw + u;
+        let cur_h = ch.saturating_sub(4 * u).max(ch / 2);
+        self.fill_rounded_rect(cur_x, by + (bh - cur_h) / 2, (2 * u).min(2), cur_h, 1, theme().accent, 255);
+        if !status.is_empty() {
+            let sw = status.chars().count() * cw;
+            let sx = (bx + bw).saturating_sub(6 * u + sw);
+            let sc = if no_hit { theme().fail_text } else { theme().tab_text };
+            self.text(&status, sx, ty, sc);
+        }
         self.muted_marks = false;
         if !rect_matches(&self.fb, self.w, x0, y0, x1, y1, &backup) {
             self.mark(y0, y1);
@@ -1102,29 +1253,69 @@ impl Renderer {
         true
     }
 
-    /// Where the notice for `text` sits in `rect`: (x, y, width, height) in pixels.
+    /// Where the notice pill for `text` sits in `rect`: (x, y, width, height) in pixels.
+    /// Shadow spread stays strictly inside the grid's rows and columns so repaints leave no residue.
     pub fn notice_box(&self, text: &str, rect: Rect) -> (usize, usize, usize, usize) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
-        let fit = rect.w.saturating_sub(14 * u) / cw;
-        let (bw, bh) = (text.chars().count().min(fit) * cw + 8 * u, ch + 4 * u);
-        // Inside the rows of the grid (not its leftover pixels), so repainting the rows erases it.
-        let bx = (rect.x + rect.w / cw * cw).saturating_sub(2 * u + bw).max(rect.x);
-        let by = (rect.y + rect.h / ch * ch).saturating_sub(bh).max(rect.y);
+        let pad_s = SHADOW_SPREAD * u;
+        let pad_b = pad_s + SHADOW_DY * u;
+        let lead = 8 * u;
+        let grid_w = rect.w / cw * cw;
+        let grid_h = rect.h / ch * ch;
+        let fit = grid_w.saturating_sub(2 * pad_s + 12 * u + lead) / cw.max(1);
+        let bw = text.chars().count().min(fit) * cw + 12 * u + lead;
+        let bh = ch + 6 * u;
+        let right = rect.x + grid_w;
+        let bottom = rect.y + grid_h;
+        let bx = right.saturating_sub(pad_s + bw).max(rect.x);
+        let by = bottom.saturating_sub(pad_b + bh).max(rect.y);
         (bx, by, bw, bh)
     }
 
     fn draw_notice(&mut self, text: &str, rect: Rect, recording: bool) {
-        let u = self.unit();
+        let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
         let (bx, by, bw, bh) = self.notice_box(text, rect);
-        let label: String = text.chars().take((bw - 8 * u) / self.fonts.cell_w).collect();
-        let (x0, y0, x1, y1) = (bx.min(self.w), by.min(self.h), (bx + bw).min(self.w), (by + bh).min(self.h));
+        let lead = 8 * u;
+        let max_chars = bw.saturating_sub(12 * u + lead) / cw.max(1);
+        let label: String = text.chars().take(max_chars).collect();
+        let pad_s = SHADOW_SPREAD * u;
+        let pad_b = pad_s + SHADOW_DY * u;
+        let (x0, y0, x1, y1) = (
+            bx.saturating_sub(pad_s).min(self.w),
+            by.saturating_sub(pad_s).min(self.h),
+            (bx + bw + pad_s).min(self.w),
+            (by + bh + pad_b).min(self.h),
+        );
         let mut backup = std::mem::take(&mut self.backup);
         snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
         self.muted_marks = true;
-        let border = if recording { theme().tab_recording } else { theme().tab_text };
-        self.fill(bx, by, bw, bh, border);
-        self.fill(bx + u, by + u, bw - 2 * u, bh - 2 * u, theme().panel_bg);
-        self.text(&label, bx + 4 * u, by + 2 * u, theme().fg);
+        let r = 6 * u;
+        let border = if recording { mix_color(theme().tab_recording, theme().panel_border, 65) } else { theme().panel_border };
+        self.draw_shadow(bx, by, bw, bh, r, pad_s, SHADOW_DY * u);
+        self.fill_rounded_rect(bx, by, bw, bh, r, theme().panel_bg, 255);
+        self.stroke_rounded_rect(bx, by, bw, bh, r, 1, border, 230);
+        // Leading circular status dot; recording pulses smoothly while reusing text from main.rs.
+        let dot_d = (4 * u).clamp(4, 9);
+        let dot_color = if recording {
+            if text.starts_with('○') { mix_color(theme().tab_recording, theme().panel_bg, 45) } else { theme().tab_recording }
+        } else {
+            theme().accent
+        };
+        let dx = bx + 6 * u;
+        let dy = by + (bh - dot_d) / 2;
+        self.fill_rounded_rect(dx, dy, dot_d, dot_d, dot_d / 2, dot_color, 255);
+        let body = if recording { label.trim_start_matches(['●', '○', ' ']) } else { &label };
+        let tx = dx + dot_d + 4 * u;
+        let ty = by + (bh - ch) / 2;
+        // Style secondary shortcut hints after " · " in the calmer secondary colour.
+        if let Some((head, tail)) = body.split_once(" · ") {
+            self.text(head, tx, ty, theme().fg);
+            let sep_x = tx + head.chars().count() * cw;
+            let rest = format!(" · {tail}");
+            self.text(&rest, sep_x, ty, theme().tab_text);
+        } else {
+            self.text(body, tx, ty, theme().fg);
+        }
         self.muted_marks = false;
         if !rect_matches(&self.fb, self.w, x0, y0, x1, y1, &backup) {
             self.mark(y0, y1);
@@ -1137,42 +1328,51 @@ impl Renderer {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn menu_layout(&self, items: &[&str], at: (usize, usize)) -> (Rect, Vec<(usize, usize)>) {
         let (u, cw, ch) = (self.unit(), self.fonts.cell_w, self.fonts.cell_h);
-        let w = items.iter().map(|t| t.chars().count()).max().unwrap_or(0) * cw + 12 * u;
-        let (mut y, mut rows) = (2 * u, Vec::new());
+        let w = items.iter().map(|t| t.chars().count()).max().unwrap_or(0) * cw + 14 * u;
+        let (mut y, mut rows) = (4 * u, Vec::new());
         for t in items {
-            let h = if *t == "-" { 5 * u } else { ch + 3 * u };
+            let h = if *t == "-" { 7 * u } else { ch + 6 * u };
             rows.push((y, y + h));
             y += h;
         }
-        let h = y + 2 * u;
+        let h = y + 4 * u;
         // Kept inside the window.
         let x = at.0.min(self.w.saturating_sub(w));
         let y = at.1.min(self.h.saturating_sub(h));
         (Rect { x, y, w, h }, rows.into_iter().map(|(a, b)| (y + a, y + b)).collect())
     }
 
-    /// Draw the menu; disabled items are dimmed and `hover` is highlighted.
+    /// Draw the rounded right-click menu; disabled items are dimmed and `hover` gets a soft pill.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn draw_menu(&mut self, items: &[(&str, bool)], at: (usize, usize), hover: Option<usize>) {
         let u = self.unit();
         let titles: Vec<&str> = items.iter().map(|i| i.0).collect();
         let (b, rows) = self.menu_layout(&titles, at);
-        let (x0, y0, x1, y1) = (b.x.min(self.w), b.y.min(self.h), (b.x + b.w).min(self.w), (b.y + b.h).min(self.h));
+        let pad_s = SHADOW_SPREAD * u;
+        let pad_b = pad_s + SHADOW_DY * u;
+        let (x0, y0, x1, y1) = (
+            b.x.saturating_sub(pad_s).min(self.w),
+            b.y.saturating_sub(pad_s).min(self.h),
+            (b.x + b.w + pad_s).min(self.w),
+            (b.y + b.h + pad_b).min(self.h),
+        );
         let mut backup = std::mem::take(&mut self.backup);
         snapshot_rect(&self.fb, self.w, x0, y0, x1, y1, &mut backup);
         self.muted_marks = true;
-        self.fill(b.x, b.y, b.w, b.h, theme().divider);
-        self.fill(b.x + u, b.y + u, b.w - 2 * u, b.h - 2 * u, theme().panel_bg);
-        for (i, (&(title, enabled), &(y0, y1))) in items.iter().zip(&rows).enumerate() {
+        let r = 6 * u;
+        self.draw_shadow(b.x, b.y, b.w, b.h, r, pad_s, SHADOW_DY * u);
+        self.fill_rounded_rect(b.x, b.y, b.w, b.h, r, theme().panel_bg, 255);
+        self.stroke_rounded_rect(b.x, b.y, b.w, b.h, r, 1, theme().panel_border, 220);
+        for (i, (&(title, enabled), &(ry0, ry1))) in items.iter().zip(&rows).enumerate() {
             if title == "-" {
-                self.fill(b.x + 4 * u, (y0 + y1) / 2, b.w - 8 * u, u, theme().divider);
+                self.fill(b.x + 6 * u, (ry0 + ry1) / 2, b.w.saturating_sub(12 * u), 1, theme().divider);
                 continue;
             }
             if hover == Some(i) && enabled {
-                self.fill(b.x + 2 * u, y0, b.w - 4 * u, y1 - y0, theme().sel_bg);
+                self.fill_rounded_rect(b.x + 3 * u, ry0, b.w.saturating_sub(6 * u), ry1 - ry0, 4 * u, theme().sel_bg, 255);
             }
             let color = if enabled { theme().fg } else { theme().tab_text };
-            self.text(title, b.x + 6 * u, y0 + (y1 - y0 - self.fonts.cell_h) / 2, color);
+            self.text(title, b.x + 7 * u, ry0 + (ry1 - ry0 - self.fonts.cell_h) / 2, color);
         }
         self.muted_marks = false;
         if !rect_matches(&self.fb, self.w, x0, y0, x1, y1, &backup) {
@@ -1269,6 +1469,173 @@ impl Renderer {
         }
     }
 
+    fn blend_px(&mut self, x: usize, y: usize, color: u32, alpha: u8) {
+        if alpha == 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let dst = &mut self.fb[y * self.w + x];
+        let out = if alpha == 255 {
+            color
+        } else {
+            let a = alpha as u32;
+            let mix = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
+            (mix((color >> 16) & 255, (*dst >> 16) & 255) << 16)
+                | (mix((color >> 8) & 255, (*dst >> 8) & 255) << 8)
+                | mix(color & 255, *dst & 255)
+        };
+        if *dst != out {
+            *dst = out;
+            self.mark(y, y + 1);
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: u32, alpha: u8) {
+        if w == 0 || h == 0 || alpha == 0 {
+            return;
+        }
+        let r = r.min(w / 2).min(h / 2);
+        if r == 0 && alpha == 255 {
+            self.fill(x, y, w, h, color);
+            return;
+        }
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        let rf = r as f32;
+        for py in y..y1 {
+            let dy_top = (y + r).saturating_sub(py);
+            let dy_bot = (py + 1).saturating_sub(y + h - r);
+            if dy_top == 0 && dy_bot == 0 {
+                if alpha == 255 {
+                    self.fill(x, py, w, 1, color);
+                } else {
+                    for px in x..x1 {
+                        self.blend_px(px, py, color, alpha);
+                    }
+                }
+                continue;
+            }
+            let dy = if dy_top > 0 { dy_top as f32 - 0.5 } else { dy_bot as f32 - 0.5 };
+            for px in x..x1 {
+                let dx_l = (x + r).saturating_sub(px);
+                let dx_r = (px + 1).saturating_sub(x + w - r);
+                if dx_l == 0 && dx_r == 0 {
+                    self.blend_px(px, py, color, alpha);
+                } else {
+                    let dx = if dx_l > 0 { dx_l as f32 - 0.5 } else { dx_r as f32 - 0.5 };
+                    let cov = (rf + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    self.blend_px(px, py, color, (cov * alpha as f32).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn fill_rounded_top_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, color: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let r = r.min(w / 2).min(h);
+        if r > 0 {
+            self.fill_rounded_rect(x, y, w, (r * 2).min(h), r, color, 255);
+        }
+        if h > r {
+            self.fill(x, y + r, w, h - r, color);
+        }
+    }
+
+    fn stroke_rounded_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, thick: usize, color: u32, alpha: u8) {
+        if w == 0 || h == 0 || thick == 0 || alpha == 0 {
+            return;
+        }
+        let r = r.min(w / 2).min(h / 2);
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        let (rf, tf) = (r as f32, thick as f32);
+        let inner = (rf - tf).max(0.0);
+        for py in y..y1 {
+            let dy_top = (y + r).saturating_sub(py);
+            let dy_bot = (py + 1).saturating_sub(y + h - r);
+            if dy_top == 0 && dy_bot == 0 {
+                for px in x..x.saturating_add(thick).min(x1) {
+                    self.blend_px(px, py, color, alpha);
+                }
+                for px in (x + w).saturating_sub(thick)..x1 {
+                    self.blend_px(px, py, color, alpha);
+                }
+                continue;
+            }
+            let dy = if dy_top > 0 { dy_top as f32 - 0.5 } else { dy_bot as f32 - 0.5 };
+            for px in x..x1 {
+                let dx_l = (x + r).saturating_sub(px);
+                let dx_r = (px + 1).saturating_sub(x + w - r);
+                if dx_l == 0 && dx_r == 0 {
+                    if py < y + thick || py + thick >= y + h {
+                        self.blend_px(px, py, color, alpha);
+                    }
+                } else {
+                    let dx = if dx_l > 0 { dx_l as f32 - 0.5 } else { dx_r as f32 - 0.5 };
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let outer_cov = (rf + 0.5 - dist).clamp(0.0, 1.0);
+                    let inner_cov = (dist - (inner - 0.5)).clamp(0.0, 1.0);
+                    let cov = outer_cov.min(inner_cov);
+                    self.blend_px(px, py, color, (cov * alpha as f32).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn stroke_rounded_top_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, thick: usize, color: u32, alpha: u8) {
+        if w == 0 || h == 0 || thick == 0 || alpha == 0 {
+            return;
+        }
+        let r = r.min(w / 2).min(h);
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        let (rf, tf) = (r as f32, thick as f32);
+        let inner = (rf - tf).max(0.0);
+        for py in y..y1 {
+            let dy_top = (y + r).saturating_sub(py);
+            if dy_top == 0 {
+                for px in x..x.saturating_add(thick).min(x1) {
+                    self.blend_px(px, py, color, alpha);
+                }
+                for px in (x + w).saturating_sub(thick)..x1 {
+                    self.blend_px(px, py, color, alpha);
+                }
+                continue;
+            }
+            let dy = dy_top as f32 - 0.5;
+            for px in x..x1 {
+                let dx_l = (x + r).saturating_sub(px);
+                let dx_r = (px + 1).saturating_sub(x + w - r);
+                if dx_l == 0 && dx_r == 0 {
+                    if py < y + thick {
+                        self.blend_px(px, py, color, alpha);
+                    }
+                } else {
+                    let dx = if dx_l > 0 { dx_l as f32 - 0.5 } else { dx_r as f32 - 0.5 };
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let cov = (rf + 0.5 - dist).clamp(0.0, 1.0).min((dist - (inner - 0.5)).clamp(0.0, 1.0));
+                    self.blend_px(px, py, color, (cov * alpha as f32).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn draw_shadow(&mut self, x: usize, y: usize, w: usize, h: usize, r: usize, spread: usize, dy: usize) {
+        if spread == 0 {
+            return;
+        }
+        let bg = theme().bg;
+        let luma = ((bg >> 16) & 255) * 299 + ((bg >> 8) & 255) * 587 + (bg & 255) * 114;
+        let base_alpha: f32 = if luma > 128_000 { 16.0 } else { 36.0 };
+        let steps = spread.min(6);
+        for i in (1..=steps).rev() {
+            let s = i * spread / steps;
+            let t = 1.0 - (i as f32 - 0.5) / (steps as f32 + 0.5);
+            let alpha = (base_alpha * t * t).round() as u8;
+            if alpha > 0 {
+                self.fill_rounded_rect(x.saturating_sub(s), y.saturating_sub(s).saturating_add(dy), w + 2 * s, h + 2 * s, r + s, 0x000000, alpha);
+            }
+        }
+    }
+
     pub(crate) fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
         let x1 = (x + w).min(self.w);
         if x >= x1 {
@@ -1311,9 +1678,11 @@ mod tests {
         Chrome {
             dividers: &[],
             rail,
+            rail_hover: false,
             tabs: titles,
             statuses: &[],
             active: 0,
+            active_status: TabStatus::Idle,
             tab_hover: hover,
             rail_tip: None,
             pulse: true,
@@ -1329,7 +1698,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         for n in notices {
             g.dirty.fill(true);
-            r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some(n), recording: false, focus_frame: false });
+            r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some(n), recording: false });
         }
         r.fb
     }
@@ -1372,7 +1741,7 @@ mod tests {
         }
         g.scroll_view(10);
         g.dirty.fill(true);
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false };
         r.draw_pane(&mut g, &view);
         assert!(r.take_damage().is_some(), "the scroll change repaints the view");
         // A cursor blink redraw without any grid change must not touch the history rows.
@@ -1394,7 +1763,7 @@ mod tests {
         let setup = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\nnine\r\nten\r\neleven\r\ntwelve\r\n";
         pa.advance(&mut a, setup.as_bytes());
         pb.advance(&mut b, setup.as_bytes());
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false };
         r.draw_pane(&mut a, &view);
         r.take_damage();
         // Streaming output: scroll one line and print.
@@ -1425,7 +1794,7 @@ mod tests {
         let (mut pa, mut pb) = (vte::Parser::new(), vte::Parser::new());
         pa.advance(&mut a, setup.as_bytes());
         pb.advance(&mut b, setup.as_bytes());
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some("notice"), recording: false, focus_frame: false };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: Some("notice"), recording: false };
         r.draw_pane(&mut a, &view);
         r.take_damage();
         pa.advance(&mut a, b"alpha\r\nbeta\r\n");
@@ -1451,7 +1820,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         let mut p = vte::Parser::new();
         p.advance(&mut g, b"fn main() { a => b }");
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false };
         r.draw_pane(&mut g, &view);
         let entries: usize = r.ligature_cache.get(&0).map_or(0, |m| m.len());
         assert_eq!(entries, 1, "the symbol run should be shaped and cached once");
@@ -1470,7 +1839,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         let mut p = vte::Parser::new();
         p.advance(&mut g, b"hello world");
-        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false, focus_frame: false };
+        let view = PaneView { rect, focused: true, cursor_on: true, find: None, notice: None, recording: false };
         r.draw_pane(&mut g, &view);
         r.take_damage();
         // Repainting identical cells (forced by the grid) must not report damage.
@@ -1527,7 +1896,7 @@ mod tests {
         let mut g = Grid::new(cols, rows);
         let mut p = vte::Parser::new();
         p.advance(&mut g, "a😀b🎉c".as_bytes());
-        r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: false, find: None, notice: None, recording: false, focus_frame: false });
+        r.draw_pane(&mut g, &PaneView { rect, focused: true, cursor_on: false, find: None, notice: None, recording: false });
         // The default palette is blue-ish grey, so a strongly yellow/red pixel can only be emoji.
         let coloured = r.fb.iter().filter(|&&px| ((px >> 16) & 255) as i32 - (px & 255) as i32 > 100).count();
         assert!(coloured > 100, "only {coloured} coloured pixels");
@@ -1542,12 +1911,17 @@ mod tests {
         let mut r = Renderer::new(28.0, 20);
         r.resize(800, 300);
         r.bar_h = r.tab_bar_height();
+        let u = r.unit();
+        let dot_d = (4 * u).clamp(4, 10);
+        let dot_x = r.fonts.cell_w + 2 * u + dot_d / 2;
+        let ty = (r.bar_h - r.fonts.cell_h) / 2 + u;
+        let dot_y = ty + (r.fonts.cell_h.saturating_sub(dot_d)) / 2 + dot_d / 2;
         let titles = vec!["one".to_string(), "two".to_string()];
         let running = [TabStatus::Running, TabStatus::Idle];
         let mut c = chrome(None, &titles, TabHit::None);
         c.statuses = &running;
         r.draw_chrome(&c);
-        assert_eq!(r.fb[0], theme().tab_running, "running tab uses the vivid running colour");
+        assert_eq!(r.fb[dot_y * r.w + dot_x], theme().tab_running, "running tab dot uses the vivid running colour");
         r.take_damage();
         r.draw_chrome(&c);
         assert_eq!(r.take_damage(), None, "unchanged tab status must not repaint");
@@ -1556,19 +1930,30 @@ mod tests {
         c.statuses = &failed;
         r.draw_chrome(&c);
         assert!(r.take_damage().is_some(), "status change must repaint");
-        assert_eq!(r.fb[0], theme().tab_failed);
+        assert_eq!(r.fb[dot_y * r.w + dot_x], theme().tab_failed);
 
         let recording = [TabStatus::Recording, TabStatus::Idle];
         c.statuses = &recording;
         c.pulse = true;
         r.draw_chrome(&c);
         r.take_damage();
-        let bright = r.fb[0];
+        let bright = r.fb[dot_y * r.w + dot_x];
         c.pulse = false;
         r.draw_chrome(&c);
         assert!(r.take_damage().is_some(), "recording pulse half must repaint");
-        let dim = r.fb[0];
-        assert_ne!(bright, dim, "recording pulse toggles the tab accent brightness");
+        let dim = r.fb[dot_y * r.w + dot_x];
+        assert_ne!(bright, dim, "recording pulse toggles the tab status dot brightness");
+
+        // When bar_h == 0 (macOS native tabs / single tab), active status paints the top-edge strip.
+        let mut r2 = Renderer::new(28.0, 20);
+        r2.resize(800, 300);
+        let mut c2 = chrome(None, &[], TabHit::None);
+        c2.active_status = TabStatus::Running;
+        r2.draw_chrome(&c2);
+        assert_eq!(r2.fb[0], theme().tab_running, "top pulse strip shows running status");
+        c2.active_status = TabStatus::Idle;
+        r2.draw_chrome(&c2);
+        assert_eq!(r2.fb[0], def_bg(), "idle pulse strip clears cleanly");
     }
 
     #[test]
@@ -1601,7 +1986,7 @@ mod tests {
     }
 
     #[test]
-    fn focused_split_pane_gets_accent_glint_and_divider() {
+    fn focused_split_pane_gets_muted_divider_without_top_left_glint() {
         let mut r = Renderer::new(28.0, 20);
         r.resize(500, 400);
         let rect = r.area();
@@ -1610,32 +1995,76 @@ mod tests {
         let view = PaneView {
             rect,
             focused: true,
-            cursor_on: true,
+            cursor_on: false,
             find: None,
             notice: None,
             recording: false,
-            focus_frame: true,
         };
         r.draw_pane(&mut g, &view);
-        assert_eq!(r.fb[rect.y * r.w + rect.x], theme().accent, "focused split pane glint");
+        assert_eq!(r.fb[rect.y * r.w + rect.x], def_bg(), "row 0 col 0 stays free of any colliding glint bar");
 
         let mut r2 = Renderer::new(28.0, 20);
         r2.resize(500, 400);
-        let d = Rect { x: 200, y: 20, w: 6, h: 100 };
+        let d = Rect { x: 200, y: 20, w: 8, h: 100 };
         let f = Rect { x: 0, y: 20, w: 200, h: 100 };
         let c = Chrome {
             dividers: &[d],
             rail: None,
+            rail_hover: false,
             tabs: &[],
             statuses: &[],
             active: 0,
+            active_status: TabStatus::Idle,
             tab_hover: TabHit::None,
             rail_tip: None,
             pulse: true,
             focused: Some(f),
         };
         r2.draw_chrome(&c);
-        assert_eq!(r2.fb[50 * r2.w + (d.x + 2)], theme().accent, "divider touching the focused pane glows");
+        assert_eq!(r2.fb[50 * r2.w + (d.x + 3)], mix_color(theme().accent, theme().divider, 50), "divider touching the focused pane gets muted accent tint");
+    }
+
+    #[test]
+    fn command_gutter_stays_inside_left_margin_and_clears_on_scroll() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(500, 400);
+        let rect = r.area();
+        assert!(rect.x >= 4 * r.unit(), "asymmetric left margin leaves room for gutter markers");
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        p.advance(&mut g, b"\x1b]133;A\x07$ false\r\n\x1b]133;C;cmdline_url=false\x07boom\r\n\x1b]133;D;2\x07");
+        let view = PaneView { rect, focused: true, cursor_on: false, find: None, notice: None, recording: false };
+        r.draw_pane(&mut g, &view);
+        let gx = r.gutter_left(rect.x);
+        assert!(gx < rect.x, "gutter bar sits strictly to the left of cell text");
+        let mid_y = rect.y + r.fonts.cell_h / 2;
+        assert_eq!(r.fb[mid_y * r.w + gx], theme().tab_failed, "failed command shows coral gutter bar");
+    }
+
+    #[test]
+    fn rounded_find_bar_and_shadow_clear_cleanly_after_scroll() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(500, 400);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let setup = "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n";
+        let mut a = Grid::new(cols, rows);
+        let mut b = Grid::new(cols, rows);
+        let (mut pa, mut pb) = (vte::Parser::new(), vte::Parser::new());
+        pa.advance(&mut a, setup.as_bytes());
+        pb.advance(&mut b, setup.as_bytes());
+        let view = PaneView { rect, focused: true, cursor_on: true, find: Some("no"), notice: None, recording: false };
+        r.draw_pane(&mut a, &view);
+        r.take_damage();
+        pa.advance(&mut a, b"alpha\r\nbeta\r\n");
+        pb.advance(&mut b, b"alpha\r\nbeta\r\n");
+        r.draw_pane(&mut a, &view);
+        let mut r2 = Renderer::new(28.0, 20);
+        r2.resize(500, 400);
+        b.dirty.fill(true);
+        r2.draw_pane(&mut b, &view);
+        assert!(r.fb == r2.fb, "find bar shadow residue after incremental scroll");
     }
 
 }
