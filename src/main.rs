@@ -2058,21 +2058,21 @@ impl Win {
                 cwd = t.grid.cwd.clone();
             }
         }
-        let (status_color, text_color) = if recording {
-            (Some(th.tab_recording), th.tab_recording)
+        let text_color = if recording {
+            th.tab_recording
         } else if running {
-            (Some(th.tab_running), th.tab_running)
+            th.tab_running
         } else if failed {
-            (Some(th.tab_failed), th.tab_failed)
+            th.tab_failed
         } else {
-            (None, th.tab_text_active)
+            th.tab_text_active
         };
         let title = if tab.title.is_empty() { "shell".to_string() } else { tab.title.clone() };
         let tooltip = match &cwd {
             Some(d) if !d.is_empty() => format!("{title}\n{d}"),
             _ => title.clone(),
         };
-        macos::TabChrome { title, tooltip, text_color, status_color, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
+        macos::TabChrome { title, tooltip, text_color, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
     }
 
     /// Apply native macOS window-tab styling when any of its inputs changed.
