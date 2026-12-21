@@ -24,6 +24,14 @@ Pushing a `v*` tag starts a release pipeline.
 Artifacts are downloadable from the **Releases** page (Deploy → Releases → tag) and the **Package
 Registry** (`packages/generic/litty/<version>/<file>`).
 
+## Performance profiling and PGO
+
+`litty bench [iterations]` runs the headless parser/renderer benchmark without opening a window.
+`ci/pgo-build.sh` builds an instrumented binary, trains it with `litty bench`, and produces a
+profile-guided optimized binary at `target/pgo/release/litty` (requires
+`rustup component add llvm-tools-preview`). Set `LITTY_PROFILE=1` on a normal launch to print
+startup phase timings.
+
 ## Optional CI/CD variables
 
 These map to the secrets used by the GitHub release workflow. Mark secrets as **Protected** and

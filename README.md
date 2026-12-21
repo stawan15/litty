@@ -36,6 +36,7 @@ A small, fast terminal for macOS and Linux. Zero config: no settings file.
     cargo run --release            # login shell
     cargo run --release -- -e cmd  # run a command instead
     litty img photo.jpg            # show pictures in the terminal you're in
+    litty bench                    # headless parser/renderer micro-benchmark
 
 ## Configuration (optional)
 
@@ -44,7 +45,7 @@ settings with native controls; on Linux, Ctrl+Shift+, (or Settings… in the rig
 opens the file in your editor. The file is `~/.config/litty/config`
 (`$XDG_CONFIG_HOME/litty/config`), one `key = value` per line, `#` for comments:
 
-    theme = dark          # dark | light | auto (auto follows the system appearance at startup)
+    theme = dark          # dark | light | lit | auto (auto follows the system appearance at startup)
     font-size = 14        # points; overrides the zoom remembered from the last session
     cursor = block        # block | bar | underline
     cursor-blink = false
@@ -128,14 +129,23 @@ quit. When nothing is happening it stays still and costs no CPU.
   your Desktop; press it again to stop. Play it with `asciinema play` or embed it on a web page.
 - **Tabs and splits.** Cmd+T opens a tab in the current directory. On macOS tabs are native window
   tabs (real NSWindows in one tab group: drag to detach, Mission Control, the system tab bar); on
-  Linux litty draws its own tab bar. Cmd+D splits right, Cmd+Shift+D splits down; drag a divider to resize; inactive
-  panes are dimmed. Cmd+Shift+Enter zooms one pane.
+  Linux litty draws its own tab bar. **Lit Pulse** colours show running (luminous aqua), failed
+  (coral red) and recording (amber) tabs at a glance; recording gently breathes. Cmd+D splits right,
+  Cmd+Shift+D splits down; drag a divider to resize; inactive panes are dimmed, and the focused pane
+  gets a subtle accent glint and glowing divider edge. Cmd+Shift+Enter zooms one pane.
+- **Lit palette.** `theme = lit` selects litty's signature deep-ink palette with a luminous aqua
+  accent and warm paper foreground, tuned to stay readable in every state.
 - **Reflow.** Resizing re-wraps lines (prompts stay intact), keeping the cursor on its text.
 - **Ligatures** (`=>`, `!=`, `->`, `<=`, `|>`, ...) with Maple Mono, plus bold-as-bright colours,
   block / underline / bar cursors (blinking when an application asks), double-click to select a
   word, triple-click a line, and the window remembers its size and zoom.
-- **Scroll rail.** The right edge shows where you are in the history; failed commands and find
-  matches appear as ticks. Click or drag it to jump.
+- **Litty Rail.** The right edge shows where you are in the history; failed commands, the
+  currently running command and find matches appear as coloured ticks. Hover a tick to see the
+  command name plus exit status/duration in a compact card, and click or drag the rail to jump.
+- **Performance.** PTY output is parsed in short lock slices so input and redraws stay responsive
+  during floods, and the renderer reuses per-frame buffers. `litty bench` measures the headless
+  parser/renderer path; `ci/pgo-build.sh` builds a PGO-optimised binary using that workload.
+  `LITTY_PROFILE=1` prints startup phase timings.
 - **Find** (Cmd+F): highlights every match, Enter / Shift+Enter to step, Esc to close.
 - **Links:** hold Cmd (Ctrl on Linux) and click a URL.
 - **Right-click menu:** Copy, Paste, Open Link, Split, Clear, Reopen Closed Tab, Settings
