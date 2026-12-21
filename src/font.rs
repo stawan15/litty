@@ -297,10 +297,14 @@ impl Fonts {
             .find_map(|f| Face::load(f.files[0], f.index[0], px).map(|face| (f, face)))
             .expect("no monospace font found");
         let scaled = regular.font.as_scaled(regular.scale);
+        let raw_h = (scaled.ascent() - scaled.descent()).ceil();
+        let lh = crate::config::get().line_height.clamp(1.0, 1.8);
+        let cell_h = (raw_h * lh).round().max(raw_h) as usize;
+        let extra = cell_h as f32 - raw_h;
         Fonts {
             cell_w: regular.advance(regular.font.glyph_id('M')).round() as usize,
-            cell_h: (scaled.ascent() - scaled.descent()).ceil() as usize,
-            ascent: scaled.ascent().round() as i32,
+            cell_h,
+            ascent: (scaled.ascent() + extra * 0.5).round() as i32,
             family,
             faces: [Some(regular), None, None, None],
             tried: [true, false, false, false],

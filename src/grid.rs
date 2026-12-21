@@ -2317,7 +2317,9 @@ mod tests {
         let mut g = Grid::new(10, 3);
         feed(&mut g, "\x1b]11;?\x07\x1b]10;?\x1b\\\x1b]4;1;?\x07");
         let reply = String::from_utf8(g.reply.clone()).unwrap();
-        assert!(reply.starts_with("\x1b]11;rgb:1a1a/1b1b/2626\x07\x1b]10;rgb:c0c0/caca/f5f5\x1b\\\x1b]4;1;rgb:"), "{reply:?}");
+        let hex4 = |c: u32| format!("rgb:{:04x}/{:04x}/{:04x}", ((c >> 16) & 255) * 257, ((c >> 8) & 255) * 257, (c & 255) * 257);
+        let expected = format!("\x1b]11;{}\x07\x1b]10;{}\x1b\\\x1b]4;1;{}\x07", hex4(def_bg()), hex4(def_fg()), hex4(ansi()[1]));
+        assert_eq!(reply, expected);
     }
 
     #[test]
