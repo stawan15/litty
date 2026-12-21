@@ -1,10 +1,9 @@
 #!/bin/sh
-# Run inside a Linux rust container (see .gitlab-ci.yml) to build the release packages.
+# Run inside the Linux CI image (ci/Dockerfile, see .gitlab-ci.yml) to build the release packages.
+# The image already has the apt tools, cargo-deb and cargo-generate-rpm; the runner mounts a
+# persistent Cargo target volume so unchanged dependencies are not rebuilt every pipeline.
 set -eu
 TARGET="${1:?usage: linux-build.sh TARGET}"
-apt-get update
-apt-get install -y --no-install-recommends pkg-config libssl-dev ncurses-bin
-cargo install --locked cargo-deb cargo-generate-rpm
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cargo test --release
 cargo build --release
