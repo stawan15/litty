@@ -93,7 +93,21 @@ macos:
         for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 2; done
       fi
   script:
-    - docker run --rm --platform "$DOCKER_PLATFORM" -v "$CI_PROJECT_DIR":/src -w /src rust:latest bash ci/linux-build.sh "$TARGET"
+    - |
+      set -eu
+      # Build/pull from the cached CI image layers instead of installing apt packages and
+      # packing tools on every single job.
+      IMAGE="litty-ci-$(printf %s "$DOCKER_PLATFORM" | tr / -):latest"
+      docker build --platform "$DOCKER_PLATFORM" -t "$IMAGE" -f ci/Dockerfile ci
+      docker volume create "litty-ci-registry-$TARGET" >/dev/null
+      docker volume create "litty-ci-target-$TARGET" >/dev/null
+      # The target volume hides the fresh checkout's target/ dir so Cargo can reuse compiled
+      # dependencies across releases. Registry cache is separate per target/arch as well.
+      docker run --rm --platform "$DOCKER_PLATFORM" \
+        -v "$CI_PROJECT_DIR":/src -w /src \
+        -v "litty-ci-registry-$TARGET:/usr/local/cargo/registry" \
+        -v "litty-ci-target-$TARGET:/src/target" \
+        "$IMAGE" bash ci/linux-build.sh "$TARGET"
   artifacts:
     paths:
       - out/*

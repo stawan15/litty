@@ -109,7 +109,25 @@ pub fn skip(version: &str) {
 /// The newest release tag, from the redirect of GitLab's latest-release permalink.
 fn fetch_latest() -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSLI", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}"])
+        .args([
+            "-fsSLI",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "20",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
+            "--retry-connrefused",
+            "--retry-all-errors",
+            "--retry-max-time",
+            "30",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+        ])
         .arg(latest_url(&base()))
         .stderr(Stdio::null())
         .output()
@@ -205,8 +223,42 @@ pub fn managed_by() -> Option<String> {
 }
 
 fn download(url: &str, to: &Path) -> Result<(), String> {
-    let ok = Command::new("curl").args(["-fsSL", "--max-time", "600", "-o"]).arg(to).arg(url).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    if ok { Ok(()) } else { Err(format!("download failed: {url}")) }
+    // Download into a sibling `.part` file so a failed/partial transfer never looks like a complete
+    // asset; curl retries transient HTTP/network failures with a short backoff before we give up.
+    let mut part = to.as_os_str().to_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let _ = std::fs::remove_file(&part);
+    let status = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "600",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "1",
+            "--retry-connrefused",
+            "--retry-all-errors",
+            "--retry-max-time",
+            "60",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(url)
+        .stderr(Stdio::null())
+        .status();
+    let result = match status {
+        Ok(s) if s.success() => std::fs::rename(&part, to).map_err(|e| e.to_string()),
+        Ok(s) => Err(format!("download failed: {url} (curl exit {})", s.code().unwrap_or(-1))),
+        Err(e) => Err(format!("download failed: {url} ({e})")),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 /// Check `file` against `file.sig` (raw ed25519 signature) with the built-in public keys.
@@ -482,6 +534,35 @@ mod tests {
         assert!(!scratch.exists());
         assert!(!marker.exists());
         assert!(!parent.join("another-app.app").exists(), "stale marker must not rename scratch bundles");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_retries_transient_failure_and_parses_part() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("litty-download-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("asset.bin");
+        let server = std::thread::spawn(move || {
+            for (status, body) in [("502 Bad Gateway", "temporary"), ("200 OK", "ok-content")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 512];
+                let _ = stream.read(&mut request);
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        download(&format!("http://{addr}/asset.bin"), &to).unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "ok-content");
+        let mut part = to.as_os_str().to_os_string();
+        part.push(".part");
+        assert!(!PathBuf::from(part).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
