@@ -51,6 +51,8 @@ pub struct TabChrome {
     pub tooltip: String,
     /// Colour of the monospaced tab title: normal label, accent while busy, or a status colour.
     pub text_color: u32,
+    /// Lit Pulse status colour painted as a title underline; None when idle.
+    pub status_color: Option<u32>,
     /// Terminal background, so the titlebar/tab area blends with the theme.
     pub background: u32,
     /// False while the window is see-through (`background-opacity < 1`).
@@ -63,10 +65,27 @@ fn ns_color(rgb: u32, alpha: f64) -> Retained<AnyObject> {
     unsafe { msg_send![class!(NSColor), colorWithSRGBRed: r, green: g, blue: b, alpha: alpha] }
 }
 
+/// When a native tab group has more than one window, macOS 26 draws the active window title
+/// again above the tab bar. Keep the stored title for Window menu/accessibility, but hide the
+/// duplicate visual title while tabs are shown; single windows keep their normal title.
+pub fn sync_title_visibility(w: &Window) {
+    let Some(win) = ns_window(w) else { return };
+    // SAFETY: plain AppKit messages on the main thread.
+    unsafe {
+        let tabs: Option<Retained<AnyObject>> = msg_send![&*win, tabbedWindows];
+        let count: usize = match &tabs {
+            Some(tabs) => msg_send![&**tabs, count],
+            None => 0,
+        };
+        let _: () = msg_send![&*win, setTitleVisibility: if count > 1 { 1isize } else { 0isize }];
+    }
+}
+
 /// Style a native window tab while keeping AppKit's tab bar and behaviours: themed titlebar/
-/// background, no separator, monospaced coloured tab title and tooltip.
+/// background, no separator, monospaced coloured tab title, status underline and tooltip.
 pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
     let Some(win) = ns_window(w) else { return };
+    sync_title_visibility(w);
     // SAFETY: AppKit calls on the main thread with valid receivers; all objects are retained locally.
     unsafe {
         let _: () = msg_send![&*win, setTitlebarAppearsTransparent: Bool::YES];
@@ -85,12 +104,22 @@ pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
         let color_key = NSString::from_str("NSColor");
         let _: () = msg_send![&*attrs, setObject: &*font, forKey: &*font_key];
         let _: () = msg_send![&*attrs, setObject: &*color, forKey: &*color_key];
+        // AppKit overrides selected-tab text colour to white; an underline colour survives that
+        // override, keeping Lit Pulse status readable on the active tab too.
+        if let Some(rgb) = chrome.status_color {
+            let underline_color = ns_color(rgb, 1.0);
+            let underline_key = NSString::from_str("NSUnderline");
+            let underline_color_key = NSString::from_str("NSUnderlineColor");
+            let single: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithInt: 1i32];
+            let _: () = msg_send![&*attrs, setObject: &*single, forKey: &*underline_key];
+            let _: () = msg_send![&*attrs, setObject: &*underline_color, forKey: &*underline_color_key];
+        }
         let attr: Retained<AnyObject> = msg_send![msg_send![class!(NSAttributedString), alloc], initWithString: &*title, attributes: &*attrs];
         let _: () = msg_send![&*tab, setAttributedTitle: &*attr];
         let tip = NSString::from_str(&chrome.tooltip);
         let _: () = msg_send![&*tab, setToolTip: &*tip];
         // No accessory view: macOS 26 centres tab labels and parks accessories at the far edge,
-        // leaving a stray floating dot. Status is carried by the title colour instead.
+        // leaving a stray floating dot. Status is carried by the title colour/underline instead.
         let _: () = msg_send![&*tab, setAccessoryView: std::ptr::null::<AnyObject>()];
     }
 }

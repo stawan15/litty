@@ -2058,21 +2058,21 @@ impl Win {
                 cwd = t.grid.cwd.clone();
             }
         }
-        let text_color = if recording {
-            th.tab_recording
+        let (status_color, text_color) = if recording {
+            (Some(th.tab_recording), th.tab_recording)
         } else if running {
-            th.tab_running
+            (Some(th.tab_running), th.tab_running)
         } else if failed {
-            th.tab_failed
+            (Some(th.tab_failed), th.tab_failed)
         } else {
-            th.tab_text_active
+            (None, th.tab_text_active)
         };
         let title = if tab.title.is_empty() { "shell".to_string() } else { tab.title.clone() };
         let tooltip = match &cwd {
             Some(d) if !d.is_empty() => format!("{title}\n{d}"),
             _ => title.clone(),
         };
-        macos::TabChrome { title, tooltip, text_color, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
+        macos::TabChrome { title, tooltip, text_color, status_color, background: th.bg, opaque: crate::config::get().opacity >= 1.0 }
     }
 
     /// Apply native macOS window-tab styling when any of its inputs changed.
@@ -2086,6 +2086,14 @@ impl Win {
             macos::apply_tab_chrome(w, &chrome);
         }
         self.chrome = Some(chrome);
+    }
+
+    /// Keep the native titlebar title hidden while this window is grouped in native tabs.
+    #[cfg(target_os = "macos")]
+    fn sync_native_title(&self) {
+        if let Some(w) = &self.window {
+            macos::sync_title_visibility(w);
+        }
     }
 
     /// A program in the visible tab is inside a synchronized update: hold the frame, but not for long.
@@ -2193,6 +2201,8 @@ impl Win {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                #[cfg(target_os = "macos")]
+                self.sync_native_title();
                 if !self.tabs.is_empty() {
                     self.report_focus(f);
                     // Redraw the cursor as solid or hollow.
@@ -2272,6 +2282,10 @@ impl App {
         if let Some(id) = win.window.as_ref().map(|w| w.id()) {
             self.last_focus = Some(id);
             self.wins.insert(id, win);
+            #[cfg(target_os = "macos")]
+            for w in self.wins.values() {
+                w.sync_native_title();
+            }
         }
     }
 
@@ -2571,6 +2585,10 @@ impl App {
             if self.wins.is_empty() && !self.is_quick(&w) {
                 w.save_state();
             }
+        }
+        #[cfg(target_os = "macos")]
+        for w in self.wins.values() {
+            w.sync_native_title();
         }
     }
 
