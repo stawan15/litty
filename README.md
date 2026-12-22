@@ -98,8 +98,8 @@ XTWINOPS size reports, alternate screen, scrollback with reflow.
 
 ## Updates
 
-litty checks for a newer release when it starts, at most once an hour (a single request to GitLab; turn it off with
-`LITTY_NO_UPDATE_CHECK=1`). When one exists a small `↑ litty x.y.z` notice appears in the corner of the
+litty checks for a newer release when it starts, at most once an hour (a tiny request to GitLab, falling back to
+GitHub if GitLab is unavailable or rate-limited; turn it off with `LITTY_NO_UPDATE_CHECK=1`). When one exists a small `↑ litty x.y.z` notice appears in the corner of the
 window. Click it or press Cmd+Shift+U (Ctrl+Shift+U on Linux) to open it: Enter downloads the release in the
 background and installs it when you quit, Esc skips that version. If litty came from the .deb or .rpm,
 Enter downloads the new package and installs it right away (the system asks for your password), and
