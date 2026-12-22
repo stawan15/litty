@@ -79,4 +79,6 @@ The in-app self-updater (`src/update.rs`), `install.sh`, Homebrew templates, REA
 metadata point at GitLab Releases and the GitLab Generic Package Registry as the primary download
 source. The GitHub mirror release workflow remains for legacy clients (and signs with the previous
 key, which new builds also trust). The self-updater checks the GitLab latest-release permalink and
-downloads files from `https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/<version>/<file>`.
+downloads files from `https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/<version>/<file>`,
+falling back to the GitHub mirror's `releases/latest` and `releases/download/v<version>/<file>` when
+GitLab is unreachable or rate-limited. All downloads still pass ed25519 signature verification.
