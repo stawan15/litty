@@ -36,10 +36,21 @@ pub enum State {
     Failed(String),
 }
 
-/// Project page; GitLab is the primary release host. `LITTY_UPDATE_BASE` overrides it for mirrors
-/// (the release permalink and Generic Package Registry API are derived from this URL).
-fn base() -> String {
-    std::env::var("LITTY_UPDATE_BASE").unwrap_or_else(|_| "https://gitlab.com/sutipojr/litty".into())
+/// GitLab is the primary release host; GitHub is the mirror/fallback when GitLab is unreachable or
+/// rate-limited. `LITTY_UPDATE_BASE` overrides both for custom mirrors (the release permalink and
+/// asset URLs are derived from this URL).
+const DEFAULT_BASE: &str = "https://gitlab.com/sutipojr/litty";
+const FALLBACK_BASE: &str = "https://github.com/stawan15/litty";
+
+fn update_bases(override_base: Option<String>) -> Vec<String> {
+    match override_base {
+        Some(base) => vec![base],
+        None => vec![DEFAULT_BASE.into(), FALLBACK_BASE.into()],
+    }
+}
+
+fn bases() -> Vec<String> {
+    update_bases(std::env::var("LITTY_UPDATE_BASE").ok())
 }
 
 fn latest_url(base: &str) -> String {
@@ -51,11 +62,14 @@ fn release_tag(url: &str) -> Option<String> {
     parse_version(tag).map(|_| tag.to_string())
 }
 
-/// Base URL for a release's files in the GitLab Generic Package Registry.
+/// Base URL for a release's files: GitLab's Generic Package Registry, or GitHub release assets.
 fn asset_base(base: &str, version: &str) -> Option<String> {
     let base = base.trim_end_matches('/');
     let (scheme, rest) = base.split_once("://")?;
     let (host, path) = rest.split_once('/')?;
+    if host == "github.com" || host == "www.github.com" {
+        return Some(format!("{scheme}://{host}/{}/releases/download/v{version}", path.trim_matches('/')));
+    }
     let project = path.trim_matches('/').replace('/', "%2F");
     Some(format!("{scheme}://{host}/api/v4/projects/{project}/packages/generic/litty/{version}"))
 }
@@ -106,29 +120,12 @@ pub fn skip(version: &str) {
     write_state(ts, &latest, version);
 }
 
-/// The newest release tag, from the redirect of GitLab's latest-release permalink.
-fn fetch_latest() -> Option<String> {
+/// The newest release tag, from the redirect of a latest-release permalink. No retries here: a
+/// rate-limited GitLab should fail over to GitHub immediately rather than wait out Retry-After.
+fn fetch_latest_from(base: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args([
-            "-fsSLI",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "20",
-            "--retry",
-            "2",
-            "--retry-delay",
-            "1",
-            "--retry-connrefused",
-            "--retry-all-errors",
-            "--retry-max-time",
-            "30",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{url_effective}",
-        ])
-        .arg(latest_url(&base()))
+        .args(["-fsSLI", "--connect-timeout", "5", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}"])
+        .arg(latest_url(base))
         .stderr(Stdio::null())
         .output()
         .ok()
@@ -136,8 +133,17 @@ fn fetch_latest() -> Option<String> {
     release_tag(&String::from_utf8(out.stdout).ok()?)
 }
 
+fn fetch_latest_with(bases: &[String]) -> Option<String> {
+    bases.iter().find_map(|base| fetch_latest_from(base))
+}
+
+fn fetch_latest() -> Option<String> {
+    fetch_latest_with(&bases())
+}
+
 /// Report a newer release, asking the network at most once an hour. `force` (the user asked) always
-/// asks, also offers a skipped version, and reports when litty is current or GitHub can't be reached.
+/// asks, also offers a skipped version, and reports when litty is current or update servers can't be
+/// reached.
 pub fn check(force: bool, report: impl FnOnce(Event)) {
     let (ts, mut latest, skipped) = read_state();
     if force || now().saturating_sub(ts) >= CHECK_EVERY {
@@ -146,7 +152,7 @@ pub fn check(force: bool, report: impl FnOnce(Event)) {
                 latest = tag;
                 write_state(now(), &latest, &skipped);
             }
-            None if force => return report(Event::Failed("can't reach GitLab".into())),
+            None if force => return report(Event::Failed("can't reach GitLab or GitHub".into())),
             None => return,
         }
     }
@@ -287,13 +293,28 @@ pub fn stage(version: &str) -> Result<Event, String> {
     let dir = cache_dir().ok_or("no cache directory")?.join("staged-update");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let release = asset_base(&base(), version).ok_or("bad update base URL")?;
+    let releases: Vec<String> = bases().iter().filter_map(|base| asset_base(base, version)).collect();
+    if releases.is_empty() {
+        return Err("bad update base URL".into());
+    }
     let fetch = |name: &str| -> Result<PathBuf, String> {
         let path = dir.join(name);
-        download(&format!("{release}/{name}"), &path)?;
-        download(&format!("{release}/{name}.sig"), &dir.join(format!("{name}.sig")))?;
-        verify(&path, &dir.join(format!("{name}.sig")))?;
-        Ok(path)
+        let sig = dir.join(format!("{name}.sig"));
+        let mut last_err = "no update source".to_string();
+        for release in &releases {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&sig);
+            let attempt = download(&format!("{release}/{name}"), &path)
+                .and_then(|()| download(&format!("{release}/{name}.sig"), &sig))
+                .and_then(|()| verify(&path, &sig));
+            match attempt {
+                Ok(()) => return Ok(path),
+                Err(e) => last_err = e,
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&sig);
+        Err(last_err)
     };
     if cfg!(target_os = "macos") {
         let dmg = fetch(&format!("litty-{version}-macos-universal.dmg"))?;
@@ -474,16 +495,64 @@ mod tests {
     }
 
     #[test]
-    fn release_urls_use_gitlab() {
+    fn release_urls_use_gitlab_with_github_fallback() {
         let base = "https://gitlab.com/sutipojr/litty";
+        let github = "https://github.com/stawan15/litty";
         assert_eq!(latest_url(base), "https://gitlab.com/sutipojr/litty/-/releases/permalink/latest");
         assert_eq!(release_tag("https://gitlab.com/sutipojr/litty/-/releases/v0.8.8"), Some("0.8.8".into()));
+        assert_eq!(release_tag("https://github.com/stawan15/litty/releases/tag/v0.8.19"), Some("0.8.19".into()));
         assert_eq!(release_tag("https://example.test/x/latest/"), None);
         assert_eq!(
             asset_base(base, "0.8.8").as_deref(),
             Some("https://gitlab.com/api/v4/projects/sutipojr%2Flitty/packages/generic/litty/0.8.8")
         );
+        assert_eq!(
+            asset_base(github, "0.8.19").as_deref(),
+            Some("https://github.com/stawan15/litty/releases/download/v0.8.19")
+        );
         assert_eq!(asset_base("not a url", "1"), None);
+        assert_eq!(update_bases(None), vec![DEFAULT_BASE.to_string(), FALLBACK_BASE.to_string()]);
+        assert_eq!(update_bases(Some("https://mirror.test/litty".into())), vec!["https://mirror.test/litty".to_string()]);
+    }
+
+    #[test]
+    fn latest_check_falls_back_after_rate_limit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let limited = TcpListener::bind("127.0.0.1:0").unwrap();
+        let limited_addr = limited.local_addr().unwrap();
+        let limited_server = std::thread::spawn(move || {
+            let (mut stream, _) = limited.accept().unwrap();
+            let mut request = [0u8; 512];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let github = TcpListener::bind("127.0.0.1:0").unwrap();
+        let github_addr = github.local_addr().unwrap();
+        let github_server = std::thread::spawn(move || {
+            for redirect in [true, false] {
+                let (mut stream, _) = github.accept().unwrap();
+                let mut request = [0u8; 512];
+                let _ = stream.read(&mut request);
+                let response = if redirect {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{github_addr}/sutipojr/litty/releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let bases = vec![format!("http://{limited_addr}/sutipojr/litty"), format!("http://{github_addr}/sutipojr/litty")];
+        assert_eq!(fetch_latest_with(&bases), Some("9.9.9".into()));
+        limited_server.join().unwrap();
+        github_server.join().unwrap();
     }
 
     #[test]
