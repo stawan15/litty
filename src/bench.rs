@@ -48,7 +48,6 @@ pub fn run(args: &[String]) -> i32 {
             tabs: &titles,
             statuses: &statuses,
             active: i % titles.len(),
-            active_status: statuses[i % statuses.len()],
             tab_hover: TabHit::None,
             rail_tip: None,
             pulse: i % 2 == 0,

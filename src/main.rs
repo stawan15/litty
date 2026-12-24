@@ -646,7 +646,6 @@ impl Win {
             tabs: &self.titles_buf,
             statuses: &self.statuses_buf,
             active: self.active,
-            active_status,
             tab_hover: self.tab_hover,
             rail_tip: self.rail_tip.as_ref(),
             pulse: !self.blink_on && (self.statuses_buf.contains(&TabStatus::Recording) || active_status == TabStatus::Recording),

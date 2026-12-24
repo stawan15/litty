@@ -96,8 +96,8 @@ pub fn apply_tab_chrome(w: &Window, chrome: &TabChrome) {
         let Some(tab): Option<Retained<AnyObject>> = msg_send![&*win, tab] else { return };
         let plain_title = NSString::from_str(&chrome.title);
         let _: () = msg_send![&*tab, setTitle: &*plain_title];
-        // Native proportional regular font blends calmly with macOS window tabs; the active tab's
-        // Lit Pulse status is carried by the viewport top-edge strip so AppKit never overrides it.
+        // Native proportional regular font blends calmly with macOS window tabs; Lit Pulse status
+        // is carried by the leading dot in the attributed title so AppKit never overrides it.
         let font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: 12.0f64, weight: 0.0f64];
         let text_color = ns_color(chrome.text_color, 1.0);
         let font_key = NSString::from_str("NSFont");
