@@ -903,6 +903,10 @@ impl Grid {
     fn forget_screen_marks(&mut self) {
         let live = self.pushed;
         self.graphics.clear_lines(self.in_alt, live, live + self.rows as u64);
+        // Clearing the alternate screen does not reuse main-screen lines or invalidate its marks.
+        if self.in_alt {
+            return;
+        }
         self.marks.retain(|m| m.start < live);
         for m in &mut self.marks {
             if m.end.is_some_and(|e| e > live) {
@@ -911,8 +915,12 @@ impl Grid {
         }
     }
 
-    /// The command block containing absolute line `id`, if any.
+    /// The command block containing absolute line `id`, if any. Command blocks belong to the main
+    /// screen and must not bleed into full-screen alternate-screen apps (opencode, vim, less, ...).
     pub fn mark_at(&self, id: u64) -> Option<&Mark> {
+        if self.in_alt {
+            return None;
+        }
         let i = self.marks.partition_point(|m| m.start <= id).checked_sub(1)?;
         let m = &self.marks[i];
         (id < m.end.unwrap_or(self.pushed + self.cy as u64 + 1)).then_some(m)
@@ -2133,6 +2141,22 @@ mod tests {
         assert_eq!(g.marks.len(), 1);
         assert_eq!(g.marks[0].start, g.pushed);
         assert!(g.mark_at(g.pushed + 3).is_none());
+    }
+
+    #[test]
+    fn marks_stay_out_of_alternate_screen_and_survive_its_clear() {
+        let mut g = Grid::new(20, 6);
+        feed(&mut g, "\x1b]133;A\x07$ false\r\n\x1b]133;C\x07boom\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ ");
+        let mark_start = g.marks[0].start;
+        assert!(g.mark_at(mark_start).is_some());
+        feed(&mut g, "\x1b[?1049h\x1b[HTUI content");
+        assert!(g.in_alt);
+        assert!(g.mark_at(mark_start).is_none(), "failed mark must not bleed into alternate-screen app");
+        feed(&mut g, "\x1b[2J");
+        assert_eq!(g.marks.len(), 2, "clearing the alternate screen keeps main-screen marks");
+        feed(&mut g, "\x1b[?1049l");
+        assert!(!g.in_alt);
+        assert!(g.mark_at(mark_start).is_some(), "failed mark returns after leaving alternate screen");
     }
 
     #[test]

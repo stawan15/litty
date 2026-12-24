@@ -2020,6 +2020,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_gutter_does_not_leak_into_alternate_screen() {
+        let mut r = Renderer::new(28.0, 20);
+        r.resize(500, 400);
+        let rect = r.area();
+        let (cols, rows) = r.grid_size(rect);
+        let mut g = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        p.advance(&mut g, b"\x1b]133;A\x07$ false\r\n\x1b]133;C\x07boom\r\n\x1b]133;D;2\x07");
+        p.advance(&mut g, b"\x1b[?1049h\x1b[Hopencode");
+        let view = PaneView { rect, focused: true, cursor_on: false, find: None, notice: None, recording: false };
+        r.draw_pane(&mut g, &view);
+        let gx = r.gutter_left(rect.x);
+        let mid_y = rect.y + r.fonts.cell_h / 2;
+        assert_ne!(r.fb[mid_y * r.w + gx], theme().tab_failed, "failed gutter must not bleed into alternate screen");
+        assert_eq!(r.fb[mid_y * r.w + gx], def_bg(), "alternate-screen gutter stays empty");
+    }
+
+    #[test]
     fn rounded_find_bar_and_shadow_clear_cleanly_after_scroll() {
         let mut r = Renderer::new(28.0, 20);
         r.resize(500, 400);
