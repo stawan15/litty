@@ -131,10 +131,9 @@ quit. When nothing is happening it stays still and costs no CPU.
 - **Tabs and splits.** Cmd+T opens a tab in the current directory. On macOS tabs are native window
   tabs (real NSWindows in one tab group: drag to detach, Mission Control, the system tab bar); on
   Linux litty draws a rounded-pill tab bar. **Lit Pulse** colours show running (luminous aqua), failed
-  (coral red) and recording (amber) states via a quiet status dot on native/custom tabs and a crisp
-  2px top-edge viewport strip on the active window so AppKit never overrides it; recording gently
-  breathes. With native tabs, the duplicate titlebar title is hidden and single windows keep their
-  title. Cmd+D splits right, Cmd+Shift+D splits down; drag a divider to resize; inactive panes shift
+  (coral red) and recording (amber) states via a quiet leading status dot on native/custom tabs;
+  recording gently breathes. With native tabs, the duplicate titlebar title is hidden and single
+  windows keep their title. Cmd+D splits right, Cmd+Shift+D splits down; drag a divider to resize; inactive panes shift
   softly darker/lighter and dim their text, and the divider edge touching the focused pane carries a
   muted accent tint. Cmd+Shift+Enter zooms one pane.
 - **Lit palette.** `theme = lit` (default) selects litty's Quiet Ink deep-ink palette with a

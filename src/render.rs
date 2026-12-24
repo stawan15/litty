@@ -87,7 +87,7 @@ pub struct RailTip {
     pub line: u64,
 }
 
-/// Everything outside the panes: dividers, rail, tab bar, pulse strip and transient overlays.
+/// Everything outside the panes: dividers, rail, tab bar and transient overlays.
 pub struct Chrome<'a> {
     pub dividers: &'a [Rect],
     pub rail: Option<&'a Grid>,
@@ -95,8 +95,6 @@ pub struct Chrome<'a> {
     pub tabs: &'a [String],
     pub statuses: &'a [TabStatus],
     pub active: usize,
-    /// Status of the active tab (drives the quiet top-edge Lit Pulse strip when `bar_h == 0`).
-    pub active_status: TabStatus,
     pub tab_hover: TabHit,
     pub rail_tip: Option<&'a RailTip>,
     /// Soft half of the recording pulse (driven by the window blink timer only while recording).
@@ -653,7 +651,7 @@ impl Renderer {
         }
     }
 
-    /// Everything outside the panes: dividers, the Litty Rail, the tab bar, pulse strip and overlays.
+    /// Everything outside the panes: dividers, the Litty Rail, the tab bar and overlays.
     pub fn draw_chrome(&mut self, c: &Chrome) {
         let u = self.unit();
         for d in c.dividers {
@@ -690,27 +688,7 @@ impl Renderer {
         }
         if self.bar_h > 0 {
             self.draw_tabs(c.tabs, c.statuses, c.active, c.tab_hover, c.pulse);
-        } else {
-            self.draw_pulse_strip(c.active_status, c.pulse);
         }
-    }
-
-    /// Quiet 2u Lit Pulse strip along the top edge of the viewport when native/single-tab chrome
-    /// hides the custom tab bar. Immune to AppKit's selected-tab colour override.
-    fn draw_pulse_strip(&mut self, status: TabStatus, pulse: bool) {
-        let u = self.unit();
-        let h = (2 * u).min(self.pad).min(self.h);
-        if h == 0 || self.w == 0 {
-            return;
-        }
-        let color = match status {
-            TabStatus::Running => theme().tab_running,
-            TabStatus::Failed => theme().tab_failed,
-            TabStatus::Recording if pulse => theme().tab_recording,
-            TabStatus::Recording => mix_color(theme().tab_recording, def_bg(), 40),
-            TabStatus::Idle => def_bg(),
-        };
-        self.fill(0, 0, self.w, h, color);
     }
 
     fn draw_row(&mut self, g: &Grid, y: usize, view: &PaneView) {
@@ -727,7 +705,6 @@ impl Renderer {
         let matches = g.row_matches(id);
         let current = g.matches.get(g.cur_match).copied();
         let mark = g.mark_at(id);
-        let is_running = mark.is_some_and(|m| m.end.is_none() && m.out.is_some());
         let is_failed = mark.is_some_and(failed);
         let tint = is_failed && mark.is_some_and(|m| id >= m.out.unwrap_or(m.start));
         // Clear and paint the quiet left-gutter command-block indicator strictly inside left margin.
@@ -744,9 +721,6 @@ impl Renderer {
                 if gh > 0 {
                     self.fill(gx, oy + top_inset, gw, gh, theme().tab_failed);
                 }
-            } else if is_running && mark.is_some_and(|m| id >= m.start) {
-                let top_inset = if mark.is_some_and(|m| m.start == id) { 2 * u } else { 0 };
-                self.fill(gx, oy + top_inset, gw, ch.saturating_sub(top_inset), theme().tab_running);
             } else if mark.is_some_and(|m| m.start == id) {
                 let th = (ch / 2).max(2 * u);
                 let ty = oy + (ch - th) / 2;
@@ -1682,7 +1656,6 @@ mod tests {
             tabs: titles,
             statuses: &[],
             active: 0,
-            active_status: TabStatus::Idle,
             tab_hover: hover,
             rail_tip: None,
             pulse: true,
@@ -1944,16 +1917,12 @@ mod tests {
         let dim = r.fb[dot_y * r.w + dot_x];
         assert_ne!(bright, dim, "recording pulse toggles the tab status dot brightness");
 
-        // When bar_h == 0 (macOS native tabs / single tab), active status paints the top-edge strip.
+        // With native/single-tab chrome there is no viewport top-edge status strip.
         let mut r2 = Renderer::new(28.0, 20);
         r2.resize(800, 300);
-        let mut c2 = chrome(None, &[], TabHit::None);
-        c2.active_status = TabStatus::Running;
+        let c2 = chrome(None, &[], TabHit::None);
         r2.draw_chrome(&c2);
-        assert_eq!(r2.fb[0], theme().tab_running, "top pulse strip shows running status");
-        c2.active_status = TabStatus::Idle;
-        r2.draw_chrome(&c2);
-        assert_eq!(r2.fb[0], def_bg(), "idle pulse strip clears cleanly");
+        assert_eq!(r2.fb[0], def_bg(), "native/single-tab chrome leaves the top edge clean");
     }
 
     #[test]
@@ -2014,7 +1983,6 @@ mod tests {
             tabs: &[],
             statuses: &[],
             active: 0,
-            active_status: TabStatus::Idle,
             tab_hover: TabHit::None,
             rail_tip: None,
             pulse: true,
@@ -2040,6 +2008,15 @@ mod tests {
         assert!(gx < rect.x, "gutter bar sits strictly to the left of cell text");
         let mid_y = rect.y + r.fonts.cell_h / 2;
         assert_eq!(r.fb[mid_y * r.w + gx], theme().tab_failed, "failed command shows coral gutter bar");
+
+        // A running command must not paint an aqua gutter stripe down the whole pane.
+        let mut running = Grid::new(cols, rows);
+        let mut p = vte::Parser::new();
+        p.advance(&mut running, b"\x1b]133;A\x07$ sleep 10\r\n\x1b]133;C;cmdline_url=sleep\x07");
+        r.draw_pane(&mut running, &view);
+        let next_row_y = rect.y + r.fonts.cell_h + r.fonts.cell_h / 2;
+        assert_ne!(r.fb[next_row_y * r.w + gx], theme().tab_running, "running command has no left-gutter stripe");
+        assert_eq!(r.fb[next_row_y * r.w + gx], def_bg(), "running output gutter stays empty");
     }
 
     #[test]
